@@ -711,6 +711,68 @@ def test_intent_router_semantic_mention_triggers_local_standings_and_prompt_incl
     assert mock_event.message.text == "#積分 W4"
 
 
+def test_season_end_last_week_standings_and_render_standings_card_week_num_kwarg(
+    mocker, tmp_path, mock_event, mock_config
+):
+    from src.handlers.local_standings_handler import LocalStandingsHandler
+
+    renderer = MatchupFlexRenderer()
+    rows = [
+        {"rank": 1, "team_id": "11", "name": "林宗", "official_name": "這遊戲好light", "wins": 130, "losses": 70, "ties": 7, "wlt": "130-70-7", "gb": "-"},
+    ]
+    card_by_week_num = renderer.render_standings_card(week_num=23, rows=rows, is_live=False)
+    assert card_by_week_num["body"]["contents"][0]["text"] == "WEEK 23 STANDINGS"
+    assert card_by_week_num["body"]["contents"][1]["contents"][1]["text"] == "截至 W23 官方結算"
+
+    mocker.patch("src.utils.path_utils.DATA_DIR", str(tmp_path))
+    mocker.patch("src.handlers.local_standings_handler.load_config", return_value={"LEAGUE_ID": "nba.l.123"})
+    mocker.patch(
+        "src.handlers.local_standings_handler.load_league_metadata",
+        return_value={"start_date": "2026-10-20", "end_date": "2027-04-04", "end_week": 23},
+    )
+    mocker.patch.object(
+        LocalStandingsHandler,
+        "_load_team_mapping",
+        return_value={"11": "林宗", "5": "Joseph"},
+    )
+    tw_tz = pytz.timezone("Asia/Taipei")
+    mocker.patch(
+        "src.handlers.local_standings_handler._get_now_tw",
+        return_value=tw_tz.localize(datetime(2027, 4, 10, 15, 0, 0)),
+    )
+
+    standings_dir = tmp_path / "league" / "nba" / "123" / "standings"
+    standings_dir.mkdir(parents=True, exist_ok=True)
+    w23_final_standings = {
+        "league_id": "nba.l.123",
+        "completed_week": 23,
+        "scraped_date": "2027-04-04",
+        "source": "yahoo_web_official",
+        "standings": [
+            {"rank": 1, "team_id": "11", "name": "林宗", "official_name": "這遊戲好light", "wins": 130, "losses": 70, "ties": 7, "wlt": "130-70-7", "pct": 0.645, "gb": "-"},
+            {"rank": 2, "team_id": "5", "name": "Joseph", "official_name": "中和賈奈特", "wins": 120, "losses": 80, "ties": 7, "wlt": "120-80-7", "pct": 0.597, "gb": "10"},
+        ],
+    }
+    (standings_dir / "week_23_standings.json").write_text(
+        json.dumps(w23_final_standings, ensure_ascii=False), encoding="utf-8"
+    )
+    (standings_dir / "latest_standings.json").write_text(
+        json.dumps(w23_final_standings, ensure_ascii=False), encoding="utf-8"
+    )
+
+    handler = LocalStandingsHandler()
+    mock_reply_flex = mocker.patch.object(handler, "reply_flex")
+
+    mock_event.message.text = "#上週積分"
+    handler.execute(mock_event, mock_config)
+
+    mock_reply_flex.assert_called_once()
+    bubble = mock_reply_flex.call_args[0][3]
+    assert bubble["body"]["contents"][0]["text"] == "WEEK 23 STANDINGS"
+    assert bubble["body"]["contents"][1]["contents"][1]["text"] == "截至 W23 官方結算"
+
+
+
 
 
 
