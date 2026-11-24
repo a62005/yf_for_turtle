@@ -2,6 +2,7 @@ from src.services.fantasy_stat_toolkit import FantasyStatToolkit
 from src.visualizer.flex_builder import (
     build_all_play_score_card,
     build_matchup_comparison_card,
+    build_standings_card,
 )
 from src.visualizer.processor import is_mlb_pitcher_stat
 
@@ -93,3 +94,29 @@ class MatchupFlexRenderer:
             tie_rows=tie_rows,
             loss_rows=loss_rows,
         )
+
+    def render_standings_card(
+        self,
+        week_str: str | int,
+        rows: list[dict],
+        is_live: bool = True,
+        as_of_date: str | None = None,
+    ) -> dict:
+        if is_live:
+            top_tag = f"WEEK {week_str} LIVE STANDINGS"
+            subtitle = (
+                f"含 W{week_str} 即時對戰動態 ({as_of_date})"
+                if as_of_date
+                else f"含 W{week_str} 即時對戰動態"
+            )
+        else:
+            top_tag = f"WEEK {week_str} STANDINGS"
+            subtitle = f"截至 W{week_str} 官方結算"
+
+        return build_standings_card(
+            top_tag=top_tag,
+            title="🏆 聯盟積分排名",
+            subtitle=subtitle,
+            rows=rows,
+        )
+
