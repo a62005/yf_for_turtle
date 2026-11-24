@@ -15,20 +15,44 @@ def test_stats_handler_can_handle_all_commands():
     assert handler.can_handle("  #戰績  ") is True
     assert handler.can_handle("#戰績昨天") is True
     assert handler.can_handle("#戰績 昨天") is True
+    assert handler.can_handle("#昨天戰績") is True
+    assert handler.can_handle("#前一天戰績") is True
+    assert handler.can_handle("#前天戰績") is True
+    assert handler.can_handle("#前兩天戰績") is True
     assert handler.can_handle("#戰績上週") is True
     assert handler.can_handle("#戰績 上週") is True
+    assert handler.can_handle("#上週戰績") is True
+    assert handler.can_handle("#前一週戰績") is True
+    assert handler.can_handle("#前兩週戰績") is True
+    assert handler.can_handle("#戰績前兩週") is True
+    assert handler.can_handle("#上上週戰績") is True
+    assert handler.can_handle("#兩週前戰績") is True
     assert handler.can_handle("#戰績W2") is True
     assert handler.can_handle("#戰績 W2") is True
     assert handler.can_handle("#戰績w23") is True
     assert handler.can_handle("#戰績 w23") is True
+    assert handler.can_handle("#W2戰績") is True
+    assert handler.can_handle("#戰績 week2") is True
+    assert handler.can_handle("#戰績 week 2") is True
+    assert handler.can_handle("#第二週戰績") is True
+    assert handler.can_handle("#第2週戰績") is True
     assert handler.can_handle("#戰績20261120") is True
     assert handler.can_handle("#戰績 20261120") is True
+    assert handler.can_handle("#20261120戰績") is True
     assert handler.can_handle("#戰績 2026-11-20") is True
+    assert handler.can_handle("#11/20戰績") is True
+    assert handler.can_handle("#戰績 11月20日") is True
 
-    # 無效指令與非法日期
+    # 無效指令、多重時間衝突與非法日期
     assert handler.can_handle("#戰績 20261399") is False
+    assert handler.can_handle("#戰績 02/30") is False
+    assert handler.can_handle("#戰績20260101 w2") is False
+    assert handler.can_handle("#戰績 20260101 w2") is False
+    assert handler.can_handle("#上週昨天戰績") is False
+    assert handler.can_handle("#上週戰績 W2") is False
     assert handler.can_handle("#當天戰績") is False
     assert handler.can_handle("戰績") is False
+
 
 
 def test_stats_handler_parse_command():
@@ -564,4 +588,122 @@ def test_stats_handler_no_game_day_returns_latest_active_game_date(
     assert len(msgs) == 2
     assert msgs[0].text == "戰績數據日期：2026-11-26"
     assert "2026-11-26_combined.png" in msgs[1].original_content_url
+
+
+@patch("src.handlers.stats_handler.load_config")
+@patch("src.handlers.stats_handler.ApiClient")
+@patch("src.handlers.stats_handler.MessagingApi")
+def test_stats_handler_free_word_order_relative_weeks_days_and_md_dates(
+    mock_messaging_api, mock_api_client, mock_load_config, tmp_path
+):
+    """
+    測試 #戰績 自由語序與多元相對/絕對時間語意端到端查詢：
+    - #上週戰績、#前兩週戰績、#戰績 week2、#第二週戰績
+    - #前一天戰績、#前兩天戰績、#11/10戰績、#11月10日戰績
+    - 多重時間衝突 (#戰績20260101 w2, #上週昨天戰績) 與超出當季 (#前十週戰績) 靜默不回應
+    """
+    tw_tz = pytz.timezone("Asia/Taipei")
+    handler = StatsHandler()
+    mock_load_config.return_value = {
+        "LEAGUE_ID": "nba.l.49432",
+        "SERVER_URL": "https://example.ngrok.app",
+        "NEXT_SEASON_START_DATE": "2026-10-20 08:00:00",
+    }
+
+    league_dir = tmp_path / "league" / "nba" / "49432"
+    img_dir = league_dir / "image"
+    img_dir.mkdir(parents=True)
+
+    # W1 結算日: 2026-10-26 (美西 10/19~10/25)
+    (img_dir / "2026-10-26_combined.png").write_bytes(b"w1_img")
+    # W2 結算日: 2026-11-02 (美西 10/26~11/01)
+    (img_dir / "2026-11-02_combined.png").write_bytes(b"w2_img")
+    # W3: 2026-11-08 (前兩天), 2026-11-09 (前一天), 2026-11-10 (當日 11/10)
+    (img_dir / "2026-11-08_combined.png").write_bytes(b"nov08_img")
+    (img_dir / "2026-11-09_combined.png").write_bytes(b"nov09_img")
+    (img_dir / "2026-11-10_combined.png").write_bytes(b"nov10_img")
+
+    event = MagicMock(spec=MessageEvent)
+    event.message = MagicMock()
+    event.reply_token = "dummy_token"
+    config = MagicMock(spec=Configuration)
+    mock_api_instance = MagicMock()
+    mock_messaging_api.return_value = mock_api_instance
+
+    # 設定當前時間為 2026-11-11 15:00 (台灣 11/11 -> 美西 11/10 Tuesday，屬於 W4)
+    # W3: 台灣 11/08 (前三天), 11/09 (前兩天, W3 最新檔案), 11/10 (前一天, 屬於 W4)
+    with patch("src.utils.path_utils.DATA_DIR", str(tmp_path)), \
+         patch("src.handlers.stats_handler._get_now_tw", return_value=tw_tz.localize(datetime(2026, 11, 10, 15, 0))):
+
+        # 當前 2026-11-10 (美西 11/09 Monday -> W4)：
+        # - 指定第二週 (#戰績 week2 / #第二週戰績) -> W2 (2026-11-02)
+        for cmd in ("#戰績 week2", "#第二週戰績", "#戰績 week 2", "#W2戰績"):
+            mock_api_instance.reset_mock()
+            event.message.text = cmd
+            handler.execute(event, config)
+            mock_api_instance.reply_message.assert_called_once()
+            msgs = mock_api_instance.reply_message.call_args[0][0].messages
+            assert msgs[0].text == "戰績數據日期：2026-11-02", f"Failed on {cmd}"
+
+        # - 上週 (#上週戰績 / #前一週戰績) -> W4 - 1 = W3 (2026-11-09)
+        for cmd in ("#上週戰績", "#前一週戰績", "#戰績上週", "#上禮拜戰績"):
+            mock_api_instance.reset_mock()
+            event.message.text = cmd
+            handler.execute(event, config)
+            mock_api_instance.reply_message.assert_called_once()
+            msgs = mock_api_instance.reply_message.call_args[0][0].messages
+            assert msgs[0].text == "戰績數據日期：2026-11-09", f"Failed on {cmd}"
+
+        # - 前兩週 (#前兩週戰績 / #上上週戰績 / #兩週前戰績) -> W4 - 2 = W2 (2026-11-02)
+        for cmd in ("#前兩週戰績", "#戰績前兩週", "#上上週戰績", "#兩週前戰績"):
+            mock_api_instance.reset_mock()
+            event.message.text = cmd
+            handler.execute(event, config)
+            mock_api_instance.reply_message.assert_called_once()
+            msgs = mock_api_instance.reply_message.call_args[0][0].messages
+            assert msgs[0].text == "戰績數據日期：2026-11-02", f"Failed on {cmd}"
+
+        # - 前三週 (#前三週戰績 / #上上上週戰績) -> W4 - 3 = W1 (2026-10-26)
+        for cmd in ("#前三週戰績", "#上上上週戰績"):
+            mock_api_instance.reset_mock()
+            event.message.text = cmd
+            handler.execute(event, config)
+            mock_api_instance.reply_message.assert_called_once()
+            msgs = mock_api_instance.reply_message.call_args[0][0].messages
+            assert msgs[0].text == "戰績數據日期：2026-10-26", f"Failed on {cmd}"
+
+        # 3. #前一天戰績 / #昨天戰績 -> 2026-11-09
+        for cmd in ("#前一天戰績", "#昨天戰績", "#戰績前一天"):
+            mock_api_instance.reset_mock()
+            event.message.text = cmd
+            handler.execute(event, config)
+            mock_api_instance.reply_message.assert_called_once()
+            msgs = mock_api_instance.reply_message.call_args[0][0].messages
+            assert msgs[0].text == "戰績數據日期：2026-11-09", f"Failed on {cmd}"
+
+        # 4. #前兩天戰績 / #前天戰績 -> 2026-11-08
+        for cmd in ("#前兩天戰績", "#前天戰績"):
+            mock_api_instance.reset_mock()
+            event.message.text = cmd
+            handler.execute(event, config)
+            mock_api_instance.reply_message.assert_called_once()
+            msgs = mock_api_instance.reply_message.call_args[0][0].messages
+            assert msgs[0].text == "戰績數據日期：2026-11-08", f"Failed on {cmd}"
+
+        # 5. 省略年份日期 #11/10戰績 / #11月10日戰績 -> 2026-11-10
+        for cmd in ("#11/10戰績", "#戰績 11/10", "#11月10日戰績"):
+            mock_api_instance.reset_mock()
+            event.message.text = cmd
+            handler.execute(event, config)
+            mock_api_instance.reply_message.assert_called_once()
+            msgs = mock_api_instance.reply_message.call_args[0][0].messages
+            assert msgs[0].text == "戰績數據日期：2026-11-10", f"Failed on {cmd}"
+
+        # 6. 衝突時間詞與超出當季範圍 -> 靜默不回應
+        for invalid_cmd in ("#戰績20260101 w2", "#上週昨天戰績", "#前十週戰績", "#戰績 W99"):
+            mock_api_instance.reset_mock()
+            event.message.text = invalid_cmd
+            handler.execute(event, config)
+            mock_api_instance.reply_message.assert_not_called()
+
 
