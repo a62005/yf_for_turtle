@@ -1132,6 +1132,57 @@ class LocalLeagueDataRepository:
                 pass
         return {}
 
+    def _accumulate_matchup_wlt_into_records(
+        self,
+        base_records: dict[str, dict],
+        matchups: list[dict],
+        comp,
+        stat_categories: list | None,
+        team_mapping: dict | None = None,
+    ) -> None:
+        team_mapping = team_mapping or {}
+        for m in matchups:
+            t1 = m["team1"]
+            t2 = m["team2"]
+            t1_id = str(t1["team_id"])
+            t2_id = str(t2["team_id"])
+
+            for t_obj in (t1, t2):
+                tid = str(t_obj["team_id"])
+                if tid not in base_records:
+                    base_records[tid] = {
+                        "team_id": tid,
+                        "name": str(team_mapping.get(tid, t_obj.get("name") or f"Team {tid}")),
+                        "official_name": str(t_obj.get("official_name") or t_obj.get("name") or f"Team {tid}"),
+                        "wins": 0,
+                        "losses": 0,
+                        "ties": 0,
+                        "base_rank": int(tid) if tid.isdigit() else 999,
+                    }
+                else:
+                    base_records[tid]["name"] = str(
+                        team_mapping.get(tid, t_obj.get("name") or base_records[tid]["official_name"])
+                    )
+                    if t_obj.get("official_name"):
+                        base_records[tid]["official_name"] = str(t_obj["official_name"])
+
+            comp_res = comp.compare_stats(
+                t1["stats"],
+                t2["stats"],
+                stat_categories=stat_categories,
+            )
+            w1 = int(comp_res["wins"])
+            l1 = int(comp_res["losses"])
+            ties = int(comp_res["ties"])
+
+            base_records[t1_id]["wins"] += w1
+            base_records[t1_id]["losses"] += l1
+            base_records[t1_id]["ties"] += ties
+
+            base_records[t2_id]["wins"] += l1
+            base_records[t2_id]["losses"] += w1
+            base_records[t2_id]["ties"] += ties
+
     def get_settled_standings_for_week(
         self,
         league_id: str,
@@ -1232,47 +1283,13 @@ class LocalLeagueDataRepository:
             if not matchups:
                 return None
 
-            for m in matchups:
-                t1 = m["team1"]
-                t2 = m["team2"]
-                t1_id = str(t1["team_id"])
-                t2_id = str(t2["team_id"])
-
-                for t_obj in (t1, t2):
-                    tid = str(t_obj["team_id"])
-                    if tid not in base_records:
-                        base_records[tid] = {
-                            "team_id": tid,
-                            "name": str(team_mapping.get(tid, t_obj.get("name") or f"Team {tid}")),
-                            "official_name": str(t_obj.get("official_name") or t_obj.get("name") or f"Team {tid}"),
-                            "wins": 0,
-                            "losses": 0,
-                            "ties": 0,
-                            "base_rank": int(tid) if tid.isdigit() else 999,
-                        }
-                    else:
-                        base_records[tid]["name"] = str(
-                            team_mapping.get(tid, t_obj.get("name") or base_records[tid]["official_name"])
-                        )
-                        if t_obj.get("official_name"):
-                            base_records[tid]["official_name"] = str(t_obj["official_name"])
-
-                comp_res = comp.compare_stats(
-                    t1["stats"],
-                    t2["stats"],
-                    stat_categories=stat_categories,
-                )
-                w1 = int(comp_res["wins"])
-                l1 = int(comp_res["losses"])
-                ties = int(comp_res["ties"])
-
-                base_records[t1_id]["wins"] += w1
-                base_records[t1_id]["losses"] += l1
-                base_records[t1_id]["ties"] += ties
-
-                base_records[t2_id]["wins"] += l1
-                base_records[t2_id]["losses"] += w1
-                base_records[t2_id]["ties"] += ties
+            self._accumulate_matchup_wlt_into_records(
+                base_records=base_records,
+                matchups=matchups,
+                comp=comp,
+                stat_categories=stat_categories,
+                team_mapping=team_mapping,
+            )
 
         ranked_rows = comp.rank_and_compute_gb(list(base_records.values()))
         return {
@@ -1431,47 +1448,13 @@ class LocalLeagueDataRepository:
             return None, None
 
         stat_categories = None if is_stale_meta else (meta_obj.get("stat_categories") or None)
-        for m in matchups:
-            t1 = m["team1"]
-            t2 = m["team2"]
-            t1_id = str(t1["team_id"])
-            t2_id = str(t2["team_id"])
-
-            for t_obj in (t1, t2):
-                tid = str(t_obj["team_id"])
-                if tid not in base_records:
-                    base_records[tid] = {
-                        "team_id": tid,
-                        "name": str(team_mapping.get(tid, t_obj.get("name") or f"Team {tid}")),
-                        "official_name": str(t_obj.get("official_name") or t_obj.get("name") or f"Team {tid}"),
-                        "wins": 0,
-                        "losses": 0,
-                        "ties": 0,
-                        "base_rank": int(tid) if tid.isdigit() else 999,
-                    }
-                else:
-                    base_records[tid]["name"] = str(
-                        team_mapping.get(tid, t_obj.get("name") or base_records[tid]["official_name"])
-                    )
-                    if t_obj.get("official_name"):
-                        base_records[tid]["official_name"] = str(t_obj["official_name"])
-
-            comp_res = comp.compare_stats(
-                t1["stats"],
-                t2["stats"],
-                stat_categories=stat_categories,
-            )
-            w1 = int(comp_res["wins"])
-            l1 = int(comp_res["losses"])
-            ties = int(comp_res["ties"])
-
-            base_records[t1_id]["wins"] += w1
-            base_records[t1_id]["losses"] += l1
-            base_records[t1_id]["ties"] += ties
-
-            base_records[t2_id]["wins"] += l1
-            base_records[t2_id]["losses"] += w1
-            base_records[t2_id]["ties"] += ties
+        self._accumulate_matchup_wlt_into_records(
+            base_records=base_records,
+            matchups=matchups,
+            comp=comp,
+            stat_categories=stat_categories,
+            team_mapping=team_mapping,
+        )
 
         as_of_date = None
         raw_date = live_weekly_data.get("date")
@@ -1483,6 +1466,74 @@ class LocalLeagueDataRepository:
 
         ranked_rows = comp.rank_and_compute_gb(list(base_records.values()))
         return ranked_rows, as_of_date
+
+    def _resolve_current_week_standings(
+        self,
+        league_id: str,
+        current_week: int,
+        season_start_yahoo: str | None,
+        team_mapping: dict,
+        latest_snap: dict | None,
+        live_weekly_data: dict | None,
+        final_by_week: dict[int, WeeklyFileEntry],
+        config: dict,
+        meta_obj: dict,
+        is_stale_meta: bool,
+        now_tw: datetime,
+        comp,
+        allow_latest_fallback: bool,
+    ) -> tuple[list[dict] | None, int | None, bool, str | None, bool]:
+        exact_snap = self._load_valid_standings_snapshot(
+            league_id=league_id,
+            filename=f"week_{current_week}_standings.json",
+            season_start_yahoo=season_start_yahoo,
+            team_mapping=team_mapping,
+        )
+        if exact_snap and int(exact_snap.get("completed_week") or 0) == current_week:
+            return exact_snap["standings"], current_week, False, None, False
+        if latest_snap and int(latest_snap.get("completed_week") or 0) >= current_week:
+            cw = int(latest_snap.get("completed_week") or current_week) if allow_latest_fallback else current_week
+            return latest_snap["standings"], cw, False, None, False
+
+        if current_week > 1:
+            base_check = self.get_settled_standings_for_week(
+                league_id=league_id,
+                target_week=current_week - 1,
+                team_mapping=team_mapping,
+                config=config,
+                meta=meta_obj,
+                now_tw=now_tw,
+                comparator=comp,
+            )
+            if not base_check or not base_check.get("standings"):
+                if allow_latest_fallback and latest_snap and latest_snap.get("standings"):
+                    cw = int(latest_snap.get("completed_week") or current_week)
+                    return latest_snap["standings"], cw, False, None, False
+                return None, None, False, None, (not allow_latest_fallback)
+
+        target_live_data = live_weekly_data
+        if not target_live_data and current_week in final_by_week:
+            target_live_data = final_by_week[current_week].payload
+
+        if target_live_data:
+            rows, as_of_date = self._compute_live_standings_for_week(
+                league_id=league_id,
+                current_week=current_week,
+                live_weekly_data=target_live_data,
+                team_mapping=team_mapping,
+                config=config,
+                meta_obj=meta_obj,
+                is_stale_meta=is_stale_meta,
+                now_tw=now_tw,
+                comp=comp,
+            )
+            if rows:
+                return rows, current_week, True, as_of_date, False
+
+        if allow_latest_fallback and latest_snap and latest_snap.get("standings"):
+            cw = int(latest_snap.get("completed_week") or current_week)
+            return latest_snap["standings"], cw, False, None, False
+        return None, None, False, None, (not allow_latest_fallback)
 
     def load_standings_for_query(
         self,
@@ -1519,6 +1570,7 @@ class LocalLeagueDataRepository:
         )
 
         preferred_tw_date = get_stats_rule_date(now_tw)
+        base_yahoo_date = tw_date_to_yahoo_date(preferred_tw_date)
         live_weekly_data = self.load_local_weekly_data(
             league_id,
             preferred_tw_date=preferred_tw_date,
@@ -1553,60 +1605,23 @@ class LocalLeagueDataRepository:
                     return latest_snap["standings"], cw, False, None, False
                 return None, None, False, None, False
 
-            exact_snap = self._load_valid_standings_snapshot(
+            return self._resolve_current_week_standings(
                 league_id=league_id,
-                filename=f"week_{current_week}_standings.json",
+                current_week=current_week,
                 season_start_yahoo=season_start_yahoo,
                 team_mapping=team_mapping,
+                latest_snap=latest_snap,
+                live_weekly_data=live_weekly_data,
+                final_by_week=final_by_week,
+                config=config,
+                meta_obj=meta_obj,
+                is_stale_meta=is_stale_meta,
+                now_tw=now_tw,
+                comp=comp,
+                allow_latest_fallback=True,
             )
-            if exact_snap and int(exact_snap.get("completed_week") or 0) == current_week:
-                return exact_snap["standings"], current_week, False, None, False
-            if latest_snap and int(latest_snap.get("completed_week") or 0) >= current_week:
-                cw = int(latest_snap.get("completed_week") or current_week)
-                return latest_snap["standings"], cw, False, None, False
-
-            if current_week > 1:
-                base_check = self.get_settled_standings_for_week(
-                    league_id=league_id,
-                    target_week=current_week - 1,
-                    team_mapping=team_mapping,
-                    config=config,
-                    meta=meta_obj,
-                    now_tw=now_tw,
-                    comparator=comp,
-                )
-                if not base_check or not base_check.get("standings"):
-                    if latest_snap and latest_snap.get("standings"):
-                        cw = int(latest_snap.get("completed_week") or current_week)
-                        return latest_snap["standings"], cw, False, None, False
-                    return None, None, False, None, False
-
-            target_live_data = live_weekly_data
-            if not target_live_data and current_week in final_by_week:
-                target_live_data = final_by_week[current_week].payload
-
-            if target_live_data:
-                rows, as_of_date = self._compute_live_standings_for_week(
-                    league_id=league_id,
-                    current_week=current_week,
-                    live_weekly_data=target_live_data,
-                    team_mapping=team_mapping,
-                    config=config,
-                    meta_obj=meta_obj,
-                    is_stale_meta=is_stale_meta,
-                    now_tw=now_tw,
-                    comp=comp,
-                )
-                if rows:
-                    return rows, current_week, True, as_of_date, False
-
-            if latest_snap and latest_snap.get("standings"):
-                cw = int(latest_snap.get("completed_week") or current_week)
-                return latest_snap["standings"], cw, False, None, False
-            return None, None, False, None, False
 
         if current_week is None:
-            base_yahoo_date = tw_date_to_yahoo_date(preferred_tw_date)
             current_week = self.resolve_week_for_yahoo_date(
                 yahoo_date_str=base_yahoo_date,
                 payload=None,
@@ -1619,7 +1634,20 @@ class LocalLeagueDataRepository:
             return None, None, False, None, True
 
         if week_mode == "last_week":
-            target_week = current_week - 1
+            is_season_ended = bool(season_end_yahoo and base_yahoo_date > season_end_yahoo)
+            if not is_season_ended and end_week and current_week >= end_week:
+                exact_snap = self._load_valid_standings_snapshot(
+                    league_id=league_id,
+                    filename=f"week_{current_week}_standings.json",
+                    season_start_yahoo=season_start_yahoo,
+                    team_mapping=team_mapping,
+                )
+                if (
+                    (exact_snap and int(exact_snap.get("completed_week") or 0) == current_week)
+                    or (latest_snap and int(latest_snap.get("completed_week") or 0) >= current_week)
+                ):
+                    is_season_ended = True
+            target_week = current_week if is_season_ended else (current_week - 1)
             if target_week < 1 or (end_week and target_week > end_week):
                 return None, None, False, None, True
             settled = self.get_settled_standings_for_week(
@@ -1643,50 +1671,21 @@ class LocalLeagueDataRepository:
                 return None, None, False, None, True
 
             if target_week == current_week:
-                exact_snap = self._load_valid_standings_snapshot(
-                    league_id=league_id,
-                    filename=f"week_{current_week}_standings.json",
-                    season_start_yahoo=season_start_yahoo,
-                    team_mapping=team_mapping,
-                )
-                if exact_snap and int(exact_snap.get("completed_week") or 0) == current_week:
-                    return exact_snap["standings"], current_week, False, None, False
-                if latest_snap and int(latest_snap.get("completed_week") or 0) >= current_week:
-                    return latest_snap["standings"], current_week, False, None, False
-
-                if current_week > 1:
-                    base_check = self.get_settled_standings_for_week(
-                        league_id=league_id,
-                        target_week=current_week - 1,
-                        team_mapping=team_mapping,
-                        config=config,
-                        meta=meta_obj,
-                        now_tw=now_tw,
-                        comparator=comp,
-                    )
-                    if not base_check or not base_check.get("standings"):
-                        return None, None, False, None, True
-
-                target_live_data = live_weekly_data
-                if not target_live_data and current_week in final_by_week:
-                    target_live_data = final_by_week[current_week].payload
-                if not target_live_data:
-                    return None, None, False, None, True
-
-                rows, as_of_date = self._compute_live_standings_for_week(
+                return self._resolve_current_week_standings(
                     league_id=league_id,
                     current_week=current_week,
-                    live_weekly_data=target_live_data,
+                    season_start_yahoo=season_start_yahoo,
                     team_mapping=team_mapping,
+                    latest_snap=latest_snap,
+                    live_weekly_data=live_weekly_data,
+                    final_by_week=final_by_week,
                     config=config,
                     meta_obj=meta_obj,
                     is_stale_meta=is_stale_meta,
                     now_tw=now_tw,
                     comp=comp,
+                    allow_latest_fallback=False,
                 )
-                if not rows:
-                    return None, None, False, None, True
-                return rows, current_week, True, as_of_date, False
 
             settled = self.get_settled_standings_for_week(
                 league_id=league_id,

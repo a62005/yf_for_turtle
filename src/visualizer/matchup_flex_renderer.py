@@ -97,21 +97,24 @@ class MatchupFlexRenderer:
 
     def render_standings_card(
         self,
-        week_str: str | int,
-        rows: list[dict],
+        week_str: str | int | None = None,
+        rows: list[dict] | None = None,
         is_live: bool = True,
         as_of_date: str | None = None,
+        week_num: int | str | None = None,
     ) -> dict:
+        resolved_week = week_num if week_num is not None else week_str
+        rows = rows or []
         if is_live:
-            top_tag = f"WEEK {week_str} LIVE STANDINGS"
+            top_tag = f"WEEK {resolved_week} LIVE STANDINGS"
             subtitle = (
-                f"含 W{week_str} 即時對戰動態 ({as_of_date})"
+                f"含 W{resolved_week} 即時對戰動態 ({as_of_date})"
                 if as_of_date
-                else f"含 W{week_str} 即時對戰動態"
+                else f"含 W{resolved_week} 即時對戰動態"
             )
         else:
-            top_tag = f"WEEK {week_str} STANDINGS"
-            subtitle = f"截至 W{week_str} 官方結算"
+            top_tag = f"WEEK {resolved_week} STANDINGS"
+            subtitle = f"截至 W{resolved_week} 官方結算"
 
         return build_standings_card(
             top_tag=top_tag,
