@@ -24,6 +24,10 @@ _Avoid_: 歷史週結算數據
 已結束之過往週次中，該週最後一天（結算日）的本地週數據檔案（`weekly/*.json`）。
 _Avoid_: 當週即時週數據
 
+**時間維度規格 (Temporal Specification)**:
+從使用者指令中解析出的標準化查詢時間條件，區分為「預設當前（Current Default）」、「日維度（Day Dimension，含相對天數偏移與指定絕對日期）」與「週維度（Week Dimension，含相對週次偏移與指定絕對週次）」三種粒度；單一查詢指令至多僅能包含一個時間維度規格。
+_Avoid_: 時間字串、日期參數
+
 **聯賽玩家 (League Manager)**:
 參與本 Yahoo Fantasy 聯賽、擁有並管理虛擬隊伍的真實群組成員，其名單定義於聯盟的 `team_mapping.json` 中（對應指令：`#玩家`、`#對戰`、`#比分`）。
 _Avoid_: 球員、NBA 球員
