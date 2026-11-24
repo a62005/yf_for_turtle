@@ -395,3 +395,80 @@ class FantasyStatComparator:
         tie_rows.sort(key=sort_key)
         loss_rows.sort(key=sort_key)
         return win_rows, tie_rows, loss_rows
+
+    @staticmethod
+    def format_gb(gb_val: float | int | str | None) -> str:
+        if gb_val is None:
+            return "-"
+        if isinstance(gb_val, str):
+            s = gb_val.strip()
+            if not s or s == "-":
+                return "-"
+            try:
+                gb_val = float(s)
+            except (ValueError, TypeError):
+                return s
+        try:
+            val = float(gb_val)
+        except (ValueError, TypeError):
+            return "-"
+        if val <= 0:
+            return "-"
+        rounded = round(val * 2) / 2.0
+        if rounded <= 0:
+            return "-"
+        if rounded.is_integer():
+            return str(int(rounded))
+        return f"{rounded:.1f}"
+
+    @classmethod
+    def rank_and_compute_gb(cls, team_records: list[dict]) -> list[dict]:
+        if not team_records:
+            return []
+
+        def _sort_key(rec: dict) -> tuple:
+            w = int(rec.get("wins", 0) or 0)
+            l = int(rec.get("losses", 0) or 0)
+            t = int(rec.get("ties", 0) or 0)
+            pts = w + 0.5 * t
+            base_rank = rec.get("base_rank")
+            if base_rank is None:
+                try:
+                    base_rank = int(rec.get("team_id", 999))
+                except (ValueError, TypeError):
+                    base_rank = 999
+            else:
+                try:
+                    base_rank = int(base_rank)
+                except (ValueError, TypeError):
+                    base_rank = 999
+            return (-pts, -w, l, base_rank)
+
+        sorted_recs = sorted(team_records, key=_sort_key)
+        leader_w = int(sorted_recs[0].get("wins", 0) or 0)
+        leader_l = int(sorted_recs[0].get("losses", 0) or 0)
+
+        result: list[dict] = []
+        for idx, rec in enumerate(sorted_recs, 1):
+            w = int(rec.get("wins", 0) or 0)
+            l = int(rec.get("losses", 0) or 0)
+            t = int(rec.get("ties", 0) or 0)
+            total = w + l + t
+            pct = round((w + 0.5 * t) / total, 3) if total > 0 else 0.0
+            gb_num = ((leader_w - w) + (l - leader_l)) / 2.0
+            tid = str(rec.get("team_id", idx))
+            name = str(rec.get("name") or f"Team {tid}")
+            official_name = str(rec.get("official_name") or name)
+            result.append({
+                "rank": idx,
+                "team_id": tid,
+                "name": name,
+                "official_name": official_name,
+                "wins": w,
+                "losses": l,
+                "ties": t,
+                "wlt": f"{w}-{l}-{t}",
+                "pct": pct,
+                "gb": cls.format_gb(gb_num),
+            })
+        return result
