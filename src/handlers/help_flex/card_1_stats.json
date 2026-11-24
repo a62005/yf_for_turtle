@@ -27,7 +27,7 @@
       },
       {
         "type": "text",
-        "text": "支援輸入 #戰績W3 或特定日期",
+        "text": "支援輸入 #戰績W3、#積分W3 或特定日期",
         "size": "xs",
         "color": "#777777",
         "wrap": true
@@ -65,6 +65,16 @@
               "type": "message",
               "label": "上週戰績",
               "text": "#戰績上週"
+            }
+          },
+          {
+            "type": "button",
+            "style": "secondary",
+            "height": "sm",
+            "action": {
+              "type": "message",
+              "label": "聯賽積分",
+              "text": "#積分"
             }
           }
         ]

@@ -56,7 +56,7 @@ class MiscHandler(BaseHandler):
                         },
                         {
                             "type": "text",
-                            "text": "支援輸入 #戰績W3 或特定日期",
+                            "text": "支援輸入 #戰績W3、#積分W3 或特定日期",
                             "size": "xs",
                             "color": "#777777",
                             "wrap": True
@@ -94,6 +94,16 @@ class MiscHandler(BaseHandler):
                                         "type": "message",
                                         "label": "上週戰績",
                                         "text": "#戰績上週"
+                                    }
+                                },
+                                {
+                                    "type": "button",
+                                    "style": "secondary",
+                                    "height": "sm",
+                                    "action": {
+                                        "type": "message",
+                                        "label": "聯賽積分",
+                                        "text": "#積分"
                                     }
                                 }
                             ]
@@ -632,10 +642,18 @@ class MiscHandler(BaseHandler):
                     new_contents.append(item)
             elif item_type == "text":
                 text_val = item.get("text", "")
-                if "#戰績" in text_val:
+                if "#戰績" in text_val or "#積分" in text_val:
                     had_buttons_or_cmd_notes = True
-                    if not self._is_command_registered("#戰績W3"):
+                    has_stats = self._is_command_registered("#戰績W3")
+                    has_standings = self._is_command_registered("#積分W3")
+                    if not (has_stats or has_standings):
                         continue
+                    if has_stats and has_standings:
+                        item["text"] = "支援輸入 #戰績W3、#積分W3 或特定日期"
+                    elif has_stats:
+                        item["text"] = "支援輸入 #戰績W3 或特定日期"
+                    else:
+                        item["text"] = "支援輸入 #積分W3"
                     kept_command_notes += 1
                 elif "#對戰" in text_val or "#玩家" in text_val or "#比分" in text_val:
                     had_buttons_or_cmd_notes = True
@@ -758,6 +776,7 @@ class MiscHandler(BaseHandler):
             logging.error(f"[MiscHandler] 發送 Flex 幫助選單失敗: {e}，改用純文字 Fallback。")
             help_items = [
                 ("● #戰績 ：查詢當日聯賽綜合戰績（支援 #戰績昨天、#戰績上週、#戰績W3、#戰績YYYYMMDD）", "#戰績"),
+                ("● #積分 ：查詢聯賽累積 W-L-T 積分排名（支援 #上週積分、#積分W3）", "#積分"),
                 ("● #對戰 [暱稱] ：查詢指定玩家當週即時對決比分", "#對戰"),
                 ("● #比分 [暱稱] ：查詢指定玩家對全聯盟所有人的模擬比分（支援 #比分 [暱稱] W3、#比分 [暱稱] 上週）", "#比分"),
                 ("● #玩家 [暱稱] ：查詢指定玩家當日與當週戰績數據", "#玩家"),
