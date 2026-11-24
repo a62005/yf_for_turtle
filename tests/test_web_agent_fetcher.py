@@ -827,6 +827,364 @@ def test_run_web_agent_push_falls_back_to_last_active_game_date_on_no_game_day(
     assert captured_path.endswith("2026-11-26_combined.png")
 
 
+def test_get_league_standings_dir_and_format_gb_and_rank_compute(tmp_path):
+    from src.utils import path_utils
+    from src.services.fantasy_stat_toolkit import FantasyStatComparator
+
+    with patch("src.utils.path_utils.DATA_DIR", str(tmp_path)):
+        s_dir = path_utils.get_league_standings_dir("nba.l.49432")
+        assert s_dir == os.path.join(str(tmp_path), "league", "nba", "49432", "standings")
+
+    comp = FantasyStatComparator()
+    assert comp.format_gb(0) == "-"
+    assert comp.format_gb(0.0) == "-"
+    assert comp.format_gb(-1.0) == "-"
+    assert comp.format_gb(2.0) == "2"
+    assert comp.format_gb(3.5) == "3.5"
+
+    records = [
+        {"team_id": "2", "name": "陳威", "official_name": "Team 2", "wins": 25, "losses": 18, "ties": 2, "base_rank": 3},
+        {"team_id": "11", "name": "林宗", "official_name": "這遊戲好light", "wins": 29, "losses": 14, "ties": 2, "base_rank": 1},
+        {"team_id": "1", "name": "韋哥", "official_name": "Team 1", "wins": 26, "losses": 18, "ties": 1, "base_rank": 2},
+    ]
+    ranked = comp.rank_and_compute_gb(records)
+    assert [r["team_id"] for r in ranked] == ["11", "1", "2"]
+    assert ranked[0]["rank"] == 1
+    assert ranked[0]["wlt"] == "29-14-2"
+    assert ranked[0]["pct"] == 0.667
+    assert ranked[0]["gb"] == "-"
+
+    assert ranked[1]["rank"] == 2
+    assert ranked[1]["wlt"] == "26-18-1"
+    assert ranked[1]["pct"] == 0.589
+    assert ranked[1]["gb"] == "3.5"
+
+    assert ranked[2]["rank"] == 3
+    assert ranked[2]["wlt"] == "25-18-2"
+    assert ranked[2]["pct"] == 0.578
+    assert ranked[2]["gb"] == "4"
+
+
+def test_extract_standings_from_home_tables_and_archive_on_fetch(tmp_path):
+    fetcher = WebAgentFetcher(
+        team_mapping={"11": "林宗", "1": "韋哥"},
+        league_id="nba.l.49432",
+        api_key="dummy",
+    )
+    # 1. 9-Cat 聯盟 (W+L+T = 45 -> completed_week = 45 / 9 = 5)
+    scraped_9cat = {
+        "week": 6,
+        "discovered_teams": [
+            {"team_id": "11", "name": "這遊戲好light"},
+            {"team_id": "1", "name": "豆腐鴨血"},
+        ],
+        "home_tables": [
+            "Rank | Team | W-L-T | Pct | GB | Current Week | Last Week | Waiver | Moves\n"
+            "1 | 這遊戲好light (team_id: 11) | 29-14-2 | .667 | - | 0-0-0 | 6-3-0 | 5 | 12\n"
+            "*2 | 豆腐鴨血 (team_id: 1) | 26-18-1 | .589 | 3.5 | 0-0-0 | 5-4-0 | 8 | 9"
+        ],
+        "matchup_urls": ["https://basketball.fantasysports.yahoo.com/nba/49432/matchup?week=6&mid1=1&mid2=11"],
+        "daily_pages": [
+            {
+                "team_id": "11",
+                "team_name": "這遊戲好light",
+                "today_active_players": 4,
+                "tables": [
+                    "Pos | Players | Opp | MIN* | FGM/A* | FG% | FTM/A* | FT% | 3PTM | PTS | REB | AST | ST | BLK | TO |\n"
+                    " | Starting Lineup Totals |  |  | 20/36 | .556 | 9/13 | .692 | 2 | 51 | 30 | 21 | 7 | 3 | 5 |"
+                ],
+            },
+            {
+                "team_id": "1",
+                "team_name": "豆腐鴨血",
+                "today_active_players": 3,
+                "tables": [
+                    "Pos | Players | Opp | MIN* | FGM/A* | FG% | FTM/A* | FT% | 3PTM | PTS | REB | AST | ST | BLK | TO |\n"
+                    " | Starting Lineup Totals |  |  | 15/27 | .556 | 4/5 | .800 | 3 | 37 | 16 | 12 | 2 | 3 | 2 |"
+                ],
+            },
+        ],
+        "weekly_pages": [
+            {
+                "url": "https://basketball.fantasysports.yahoo.com/nba/49432/matchup?week=6&mid1=1&mid2=11",
+                "matched_team_ids": ["11", "1"],
+                "games_played_map": {"11": "4/40", "1": "3/40"},
+                "tables": [
+                    "Team | FGM/A* | FG% | FTM/A* | FT% | 3PTM | PTS | REB | AST | ST | BLK | TO |\n"
+                    "這遊戲好light (team_id: 11) | 20/36 | .556 | 9/13 | .692 | 2 | 51 | 30 | 21 | 7 | 3 | 5\n"
+                    "豆腐鴨血 (team_id: 1) | 15/27 | .556 | 4/5 | .800 | 3 | 37 | 16 | 12 | 2 | 3 | 2"
+                ],
+            }
+        ],
+    }
+
+    with patch("src.utils.path_utils.DATA_DIR", str(tmp_path)), \
+         patch("src.web_agent_fetcher.has_games_on_yahoo_date", return_value=True), \
+         patch.object(fetcher, "_scrape_league_pages", return_value=scraped_9cat):
+        fetcher.fetch_daily_and_weekly_stats("nba.l.49432", "2026-11-23")
+
+    standings_dir = tmp_path / "league" / "nba" / "49432" / "standings"
+    w5_file = standings_dir / "week_5_standings.json"
+    latest_file = standings_dir / "latest_standings.json"
+    assert w5_file.exists()
+    assert latest_file.exists()
+
+    w5_data = json.loads(w5_file.read_text(encoding="utf-8"))
+    assert w5_data["league_id"] == "nba.l.49432"
+    assert w5_data["completed_week"] == 5
+    assert w5_data["scraped_date"] == "2026-11-23"
+    assert w5_data["source"] == "yahoo_web_official"
+    assert len(w5_data["standings"]) == 2
+    assert w5_data["standings"][0] == {
+        "rank": 1,
+        "team_id": "11",
+        "name": "林宗",
+        "official_name": "這遊戲好light",
+        "wins": 29,
+        "losses": 14,
+        "ties": 2,
+        "wlt": "29-14-2",
+        "pct": 0.667,
+        "gb": "-",
+    }
+    assert w5_data["standings"][1] == {
+        "rank": 2,
+        "team_id": "1",
+        "name": "韋哥",
+        "official_name": "豆腐鴨血",
+        "wins": 26,
+        "losses": 18,
+        "ties": 1,
+        "wlt": "26-18-1",
+        "pct": 0.589,
+        "gb": "3.5",
+    }
+
+    # 2. 11-Cat 聯盟 (W+L+T = 44, weekly_list 含 DD 與 A/T -> N=11 -> completed_week = 44 / 11 = 4)
+    scraped_11cat = {
+        "home_tables": [
+            "* | Team | W-L-T | Pct | GB\n"
+            "1 | 李珠珢附屬籃球隊 (team_id: 9) | 28-14-2 | .659 | 0.0\n"
+            "2 | 我真的頂不住了 (team_id: 1) | 26-16-2 | .614 | 2.0"
+        ]
+    }
+    weekly_11cat = [
+        {
+            "team_id": "9",
+            "stats": {
+                "Game Player": "45/45",
+                "FGM/A": "286/578",
+                "FGM/FGA": "286/578",
+                "FG%": 0.495,
+                "FTM/A": "99/125",
+                "FTM/FTA": "99/125",
+                "FT%": 0.792,
+                "3PTM": 96,
+                "3PT": 96,
+                "PTS": 769,
+                "REB": 230,
+                "AST": 170,
+                "ST": 48,
+                "BLK": 15,
+                "TO": 83,
+                "A/T": 2.048,
+                "DD": 7,
+            },
+        }
+    ]
+    with patch("src.utils.path_utils.DATA_DIR", str(tmp_path)):
+        res_11 = WebAgentFetcher._extract_standings_from_home_tables(
+            scraped_11cat,
+            league_id="nba.l.49434",
+            team_mapping={"9": "林宗", "1": "韋哥"},
+            weekly_list=weekly_11cat,
+        )
+    assert res_11 is not None
+    assert res_11["completed_week"] == 4
+    assert res_11["standings"][0]["gb"] == "-"
+    assert res_11["standings"][1]["gb"] == "2"
+
+
+def test_repository_get_settled_standings_and_backfill_historical_standings(tmp_path):
+    from datetime import datetime
+    import pytz
+    from src.repositories.local_league_data_repository import LocalLeagueDataRepository
+
+    repo = LocalLeagueDataRepository()
+    league_id = "nba.l.49432"
+    league_dir = tmp_path / "league" / "nba" / "49432"
+    weekly_dir = league_dir / "weekly"
+    weekly_dir.mkdir(parents=True)
+
+    team_mapping = {
+        "1": "韋哥",
+        "2": "陳威",
+        "3": "Jerry",
+        "4": "Jason",
+    }
+    (league_dir / "team_mapping.json").write_text(
+        json.dumps(team_mapping, ensure_ascii=False), encoding="utf-8"
+    )
+
+    # Week 1: Team 1 vs Team 2 (Team 1 wins 7-1-1), Team 3 vs Team 4 (Team 3 wins 5-4-0)
+    w1_payload = {
+        "league_id": league_id,
+        "date": "2026-10-25",
+        "week": 1,
+        "team_stats": [
+            {
+                "team_id": "1",
+                "name": "韋哥",
+                "official_name": "Team 1 Official",
+                "stats": {
+                    "FG%": 0.500, "FT%": 0.800, "3PTM": 50, "PTS": 500,
+                    "REB": 200, "AST": 120, "ST": 40, "BLK": 20, "TO": 50,
+                },
+            },
+            {
+                "team_id": "2",
+                "name": "陳威",
+                "official_name": "Team 2 Official",
+                "stats": {
+                    "FG%": 0.450, "FT%": 0.800, "3PTM": 40, "PTS": 480,
+                    "REB": 210, "AST": 110, "ST": 35, "BLK": 25, "TO": 60,
+                },
+            },
+            {
+                "team_id": "3",
+                "name": "Jerry",
+                "official_name": "Team 3 Official",
+                "stats": {
+                    "FG%": 0.480, "FT%": 0.780, "3PTM": 45, "PTS": 490,
+                    "REB": 190, "AST": 100, "ST": 30, "BLK": 15, "TO": 55,
+                },
+            },
+            {
+                "team_id": "4",
+                "name": "Jason",
+                "official_name": "Team 4 Official",
+                "stats": {
+                    "FG%": 0.460, "FT%": 0.750, "3PTM": 42, "PTS": 470,
+                    "REB": 205, "AST": 115, "ST": 38, "BLK": 18, "TO": 52,
+                },
+            },
+        ],
+        "matchups": [
+            {"team1_id": "1", "team2_id": "2"},
+            {"team1_id": "3", "team2_id": "4"},
+        ],
+    }
+    (weekly_dir / "date_2026-10-25_weekly.json").write_text(
+        json.dumps(w1_payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+    # Week 2: Team 1 vs Team 3 (Team 1 wins 7-2-0), Team 2 vs Team 4 (Team 4 wins 5-4-0)
+    w2_payload = {
+        "league_id": league_id,
+        "date": "2026-11-01",
+        "week": 2,
+        "team_stats": [
+            {
+                "team_id": "1",
+                "name": "韋哥",
+                "official_name": "Team 1 Official",
+                "stats": {
+                    "FG%": 0.510, "FT%": 0.820, "3PTM": 55, "PTS": 520,
+                    "REB": 210, "AST": 130, "ST": 42, "BLK": 15, "TO": 65,
+                },
+            },
+            {
+                "team_id": "3",
+                "name": "Jerry",
+                "official_name": "Team 3 Official",
+                "stats": {
+                    "FG%": 0.470, "FT%": 0.790, "3PTM": 48, "PTS": 495,
+                    "REB": 195, "AST": 115, "ST": 33, "BLK": 22, "TO": 58,
+                },
+            },
+            {
+                "team_id": "2",
+                "name": "陳威",
+                "official_name": "Team 2 Official",
+                "stats": {
+                    "FG%": 0.490, "FT%": 0.710, "3PTM": 46, "PTS": 485,
+                    "REB": 180, "AST": 105, "ST": 28, "BLK": 14, "TO": 62,
+                },
+            },
+            {
+                "team_id": "4",
+                "name": "Jason",
+                "official_name": "Team 4 Official",
+                "stats": {
+                    "FG%": 0.465, "FT%": 0.770, "3PTM": 44, "PTS": 475,
+                    "REB": 215, "AST": 125, "ST": 39, "BLK": 19, "TO": 54,
+                },
+            },
+        ],
+        "matchups": [
+            {"team1_id": "1", "team2_id": "3"},
+            {"team1_id": "2", "team2_id": "4"},
+        ],
+    }
+    (weekly_dir / "date_2026-11-01_weekly.json").write_text(
+        json.dumps(w2_payload, ensure_ascii=False), encoding="utf-8"
+    )
+
+    now_tw = datetime(2026, 11, 5, 15, 0, tzinfo=pytz.timezone("Asia/Taipei"))
+    with patch("src.utils.path_utils.DATA_DIR", str(tmp_path)):
+        w2_settled = repo.get_settled_standings_for_week(
+            league_id=league_id,
+            target_week=2,
+            team_mapping=team_mapping,
+            config={},
+            now_tw=now_tw,
+        )
+        assert w2_settled is not None
+        assert w2_settled["completed_week"] == 2
+        st = w2_settled["standings"]
+        # Team 1: W1 (6-2-1) + W2 (7-2-0) = 13-4-1 (13.5 pts) -> Rank 1, GB "-"
+        # Team 4: W1 (5-4-0) + W2 (6-3-0) = 11-7-0 (11.0 pts) -> Rank 2, GB "2.5"
+        # Team 3: W1 (4-5-0) + W2 (2-7-0) = 6-12-0 (6.0 pts) -> Rank 3, GB "7.5"
+        # Team 2: W1 (2-6-1) + W2 (3-6-0) = 5-12-1 (5.5 pts) -> Rank 4, GB "8"
+        assert [r["team_id"] for r in st] == ["1", "4", "3", "2"]
+        assert st[0]["wlt"] == "13-4-1"
+        assert st[0]["gb"] == "-"
+        assert st[1]["wlt"] == "11-7-0"
+        assert st[1]["gb"] == "2.5"
+        assert st[2]["wlt"] == "6-12-0"
+        assert st[2]["gb"] == "7.5"
+        assert st[3]["wlt"] == "5-12-1"
+        assert st[3]["gb"] == "8"
+
+        # Test backfill_historical_standings writes week_1_standings.json, week_2_standings.json, latest_standings.json
+        backfilled = repo.backfill_historical_standings(
+            league_id=league_id,
+            max_completed_week=2,
+            team_mapping=team_mapping,
+            config={},
+            now_tw=now_tw,
+        )
+        assert set(backfilled.keys()) == {1, 2}
+        s_dir = league_dir / "standings"
+        assert (s_dir / "week_1_standings.json").exists()
+        assert (s_dir / "week_2_standings.json").exists()
+        assert (s_dir / "latest_standings.json").exists()
+
+        # Calling get_settled_standings_for_week when snapshot exists refreshes nickname from team_mapping
+        updated_mapping = dict(team_mapping, **{"1": "新暱稱韋哥"})
+        w2_reloaded = repo.get_settled_standings_for_week(
+            league_id=league_id,
+            target_week=2,
+            team_mapping=updated_mapping,
+            config={},
+            now_tw=now_tw,
+        )
+        assert w2_reloaded["standings"][0]["name"] == "新暱稱韋哥"
+
+
+
+
+
 
 
 

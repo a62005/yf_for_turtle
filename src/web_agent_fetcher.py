@@ -20,6 +20,7 @@ from src.utils.path_utils import (
     get_league_image_dir,
     get_league_daily_dir,
     get_league_weekly_dir,
+    get_league_standings_dir,
     get_league_team_mapping_path,
 )
 from src.utils.time_utils import (
@@ -1173,6 +1174,191 @@ class WebAgentFetcher:
 
         return final_daily, final_weekly
 
+    @classmethod
+    def _extract_standings_from_home_tables(
+        cls,
+        scraped_data: dict,
+        league_id: str = None,
+        team_mapping: dict = None,
+        weekly_list: list[dict] = None,
+        scraped_date: str = None,
+    ) -> dict | None:
+        """
+        從聯盟首頁的 home_tables 確定性解析 Yahoo 官方 Standings 表格。
+        依據該聯盟的計分比項 (Stat Category) 數量 N，透過 completed_week = round((W + L + T) / N)
+        自動判定官方 Standings 實際已結算的週次。
+        """
+        import re
+        from src.services.fantasy_stat_toolkit import FantasyStatToolkit, FantasyStatComparator
+
+        if not isinstance(scraped_data, dict):
+            return None
+
+        home_tables = scraped_data.get("home_tables") or []
+        if not isinstance(home_tables, list) or not home_tables:
+            return None
+
+        team_mapping = team_mapping or {}
+        official_names = {}
+        for dt in scraped_data.get("discovered_teams") or []:
+            if isinstance(dt, dict) and dt.get("team_id") and dt.get("name"):
+                official_names[str(dt["team_id"]).strip()] = str(dt["name"]).strip()
+
+        team_cell_re = re.compile(r"^(.*?)\s*\(team_id:\s*(\d+)\)\s*$")
+        wlt_re = re.compile(r"^(\d+)-(\d+)(?:-(\d+))?$")
+
+        parsed_rows: list[dict] = []
+        for tbl in home_tables:
+            lines = [ln.strip() for ln in str(tbl).splitlines() if ln.strip()]
+            if len(lines) < 2:
+                continue
+
+            header_idx = -1
+            col_map: dict[str, int] = {}
+            for idx_ln, ln in enumerate(lines):
+                cells = [c.strip().rstrip("*").strip().upper() for c in ln.split("|")]
+                if "TEAM" in cells and ("W-L-T" in cells or "W-L" in cells):
+                    header_idx = idx_ln
+                    for c_i, c_val in enumerate(cells):
+                        if c_val in ("RANK", "RK", "*") and "RANK" not in col_map:
+                            col_map["RANK"] = c_i
+                        elif c_val == "TEAM" and "TEAM" not in col_map:
+                            col_map["TEAM"] = c_i
+                        elif c_val in ("W-L-T", "W-L") and "WLT" not in col_map:
+                            col_map["WLT"] = c_i
+                        elif c_val in ("PCT", "WIN%") and "PCT" not in col_map:
+                            col_map["PCT"] = c_i
+                        elif c_val == "GB" and "GB" not in col_map:
+                            col_map["GB"] = c_i
+                    break
+
+            if header_idx < 0 or "TEAM" not in col_map or "WLT" not in col_map:
+                continue
+
+            table_rows: list[dict] = []
+            for row_ln in lines[header_idx + 1:]:
+                raw_cells = [c.strip() for c in row_ln.split("|")]
+                if len(raw_cells) <= max(col_map["TEAM"], col_map["WLT"]):
+                    continue
+
+                team_cell = raw_cells[col_map["TEAM"]]
+                tm = team_cell_re.match(team_cell)
+                if not tm:
+                    continue
+
+                raw_official_name = tm.group(1).strip()
+                tid = tm.group(2).strip()
+
+                wlt_cell = raw_cells[col_map["WLT"]].strip()
+                wm = wlt_re.match(wlt_cell)
+                if not wm:
+                    continue
+
+                wins = int(wm.group(1))
+                losses = int(wm.group(2))
+                ties = int(wm.group(3) or 0)
+                total_games = wins + losses + ties
+
+                rank_val = len(table_rows) + 1
+                if "RANK" in col_map and col_map["RANK"] < len(raw_cells):
+                    rk_str = raw_cells[col_map["RANK"]].strip().lstrip("*").rstrip(".").strip()
+                    if rk_str.isdigit():
+                        rank_val = int(rk_str)
+                elif col_map["TEAM"] > 0:
+                    rk_str = raw_cells[0].strip().lstrip("*").rstrip(".").strip()
+                    if rk_str.isdigit():
+                        rank_val = int(rk_str)
+
+                pct_val = round((wins + 0.5 * ties) / total_games, 3) if total_games > 0 else 0.0
+                if "PCT" in col_map and col_map["PCT"] < len(raw_cells):
+                    pct_raw = raw_cells[col_map["PCT"]].strip()
+                    if pct_raw and pct_raw != "-":
+                        try:
+                            p_num = float(pct_raw.rstrip("%"))
+                            if p_num > 1.0:
+                                p_num = p_num / 100.0
+                            pct_val = round(p_num, 3)
+                        except (ValueError, TypeError):
+                            pass
+
+                gb_raw = "-"
+                if "GB" in col_map and col_map["GB"] < len(raw_cells):
+                    gb_raw = raw_cells[col_map["GB"]].strip()
+                gb_formatted = FantasyStatComparator.format_gb(gb_raw)
+
+                off_name = official_names.get(tid) or raw_official_name or f"Team {tid}"
+                disp_name = team_mapping.get(tid, off_name)
+
+                table_rows.append({
+                    "rank": rank_val,
+                    "team_id": tid,
+                    "name": str(disp_name),
+                    "official_name": str(off_name),
+                    "wins": wins,
+                    "losses": losses,
+                    "ties": ties,
+                    "wlt": f"{wins}-{losses}-{ties}",
+                    "pct": pct_val,
+                    "gb": gb_formatted,
+                })
+
+            if len(table_rows) >= 2:
+                parsed_rows = table_rows
+                break
+
+        if not parsed_rows:
+            return None
+
+        # 判定該聯盟的計分比項 (Stat Category) 數量 N
+        scoring_cat_count = 0
+        if league_id:
+            try:
+                meta_path = os.path.join(get_league_dir(league_id), "metadata.json")
+                if os.path.exists(meta_path):
+                    with open(meta_path, "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    cats = meta.get("stat_categories") or []
+                    non_aux = [c for c in cats if not FantasyStatToolkit.is_auxiliary_category(c)]
+                    if non_aux:
+                        scoring_cat_count = len(non_aux)
+            except Exception:
+                pass
+
+        if scoring_cat_count <= 0 and weekly_list:
+            excluded_keys = set(FantasyStatToolkit.AUX_DISPLAY_NAMES) | {
+                "TODAY PLAYER", "GAME PLAYER", "GP_PLAYED", "GP_TOTAL", "GP_SORT_KEY",
+                "FG", "FT", "FGM", "FGA", "FTM", "FTA",
+            }
+            canon_keys: set[str] = set()
+            for wt in weekly_list:
+                if not isinstance(wt, dict) or not isinstance(wt.get("stats"), dict):
+                    continue
+                for k in wt["stats"].keys():
+                    ku = str(k).strip().upper()
+                    if ku in excluded_keys or ku.startswith("STAT_"):
+                        continue
+                    canon = cls._normalize_stat_header(ku).upper()
+                    if canon in {x.upper() for x in FantasyStatToolkit.AUX_DISPLAY_NAMES}:
+                        continue
+                    canon_keys.add(canon)
+            if canon_keys:
+                scoring_cat_count = len(canon_keys)
+
+        if scoring_cat_count <= 0:
+            scoring_cat_count = 9
+
+        totals = [r["wins"] + r["losses"] + r["ties"] for r in parsed_rows]
+        max_total = max(totals) if totals else 0
+        completed_week = int(round(max_total / float(scoring_cat_count))) if scoring_cat_count > 0 else 0
+
+        return {
+            "league_id": league_id or "",
+            "completed_week": completed_week,
+            "scraped_date": scraped_date or get_pacific_date(),
+            "source": "yahoo_web_official",
+            "standings": parsed_rows,
+        }
+
     @staticmethod
     def _sanitize_stat_categories(league_id: str, scraped_data: dict, daily_raw: list, weekly_raw: list) -> None:
         """根據網頁表格實際標題與聯賽 metadata.json 雙重校驗，剔除 AI 自行腦補計算的擴展統計欄位（如在 9-CAT 聯賽誤生出 A/T）。"""
@@ -1592,6 +1778,31 @@ class WebAgentFetcher:
                     logging.info(f"[WEB_AGENT] 已成功儲存數據表 JSON 快取 ({lid}, 日期: {date_str})")
                 except Exception as e:
                     logging.warning(f"[WEB_AGENT] 儲存數據表 JSON 快取失敗: {e}")
+
+                try:
+                    standings_payload = self._extract_standings_from_home_tables(
+                        scraped_data=scraped_data,
+                        league_id=lid,
+                        team_mapping=self.team_mapping,
+                        weekly_list=normalized_weekly,
+                        scraped_date=date_str,
+                    )
+                    if standings_payload and standings_payload.get("standings"):
+                        standings_dir = get_league_standings_dir(lid)
+                        os.makedirs(standings_dir, exist_ok=True)
+                        latest_standings_path = os.path.join(standings_dir, "latest_standings.json")
+                        with open(latest_standings_path, "w", encoding="utf-8") as sf:
+                            json.dump(standings_payload, sf, ensure_ascii=False, indent=2)
+                        comp_w = int(standings_payload.get("completed_week") or 0)
+                        if comp_w >= 1:
+                            week_standings_path = os.path.join(standings_dir, f"week_{comp_w}_standings.json")
+                            with open(week_standings_path, "w", encoding="utf-8") as wf:
+                                json.dump(standings_payload, wf, ensure_ascii=False, indent=2)
+                        logging.info(
+                            f"[WEB_AGENT] 已成功歸檔官方 Standings ({lid}, 已結算週次: W{comp_w})"
+                        )
+                except Exception as se:
+                    logging.warning(f"[WEB_AGENT] 解析或儲存官方 Standings 失敗: {se}")
 
                 return daily_stats, weekly_stats
 

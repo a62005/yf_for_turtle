@@ -11,6 +11,8 @@ from src.utils.path_utils import (
     get_league_daily_dir,
     get_league_dir,
     get_league_image_dir,
+    get_league_standings_dir,
+    get_league_team_mapping_path,
     get_league_weekly_dir,
     parse_league_id,
 )
@@ -1011,3 +1013,339 @@ class LocalLeagueDataRepository:
                             pass
 
         return daily_stats, weekly_stats
+
+    def _collect_current_season_weekly_entries(
+        self,
+        league_id: str,
+        config: dict | None = None,
+        meta: dict | None = None,
+        now_tw: datetime | None = None,
+    ) -> tuple[dict[int, WeeklyFileEntry], str | None, str | None, int | None, dict, bool]:
+        """
+        掃描本地 weekly/ 目錄中屬於當季的所有檔案，對每個週次挑選最後一天（結算日）的 WeeklyFileEntry。
+        回傳: (final_entry_by_week, season_start_yahoo, season_end_yahoo, end_week, meta, is_stale_meta)
+        """
+        config = config or {}
+        now_tw = now_tw or _get_now_tw()
+        if meta is None:
+            meta = load_league_metadata(league_id) or {}
+        else:
+            meta = meta or {}
+
+        season_start_yahoo, season_end_yahoo, end_week, is_stale_meta = self.get_current_season_bounds(
+            league_id=league_id,
+            config=config,
+            meta=meta,
+            now_tw=now_tw,
+        )
+
+        weekly_dir = get_league_weekly_dir(league_id)
+        final_by_week: dict[int, WeeklyFileEntry] = {}
+        if not os.path.exists(weekly_dir):
+            return final_by_week, season_start_yahoo, season_end_yahoo, end_week, meta, is_stale_meta
+
+        for fn in sorted(os.listdir(weekly_dir)):
+            if not fn.endswith(".json"):
+                continue
+            m = re.match(r"^(?:date_)?(\d{4}-\d{2}-\d{2})_weekly\.json$", fn)
+            if not m:
+                continue
+            y_date = m.group(1)
+            if season_start_yahoo and y_date < season_start_yahoo:
+                continue
+            if season_end_yahoo and y_date > season_end_yahoo:
+                continue
+
+            fpath = os.path.join(weekly_dir, fn)
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict) or not data.get("team_stats"):
+                    continue
+            except Exception:
+                continue
+
+            w = self.resolve_week_for_yahoo_date(
+                yahoo_date_str=y_date,
+                payload=data,
+                season_start_yahoo=season_start_yahoo,
+                end_week=end_week,
+                meta=meta,
+                is_stale_meta=is_stale_meta,
+            )
+            if w is not None and w >= 1:
+                w_int = int(w)
+                prev_entry = final_by_week.get(w_int)
+                if prev_entry is None or y_date >= prev_entry.yahoo_date:
+                    final_by_week[w_int] = WeeklyFileEntry(yahoo_date=y_date, week=w_int, payload=data)
+
+        return final_by_week, season_start_yahoo, season_end_yahoo, end_week, meta, is_stale_meta
+
+    @staticmethod
+    def _refresh_standings_names(standings_payload: dict, team_mapping: dict) -> dict:
+        from src.services.fantasy_stat_toolkit import FantasyStatComparator
+
+        copied = dict(standings_payload)
+        rows = []
+        for r in standings_payload.get("standings") or []:
+            if not isinstance(r, dict):
+                continue
+            row_copy = dict(r)
+            tid = str(row_copy.get("team_id", ""))
+            off_name = str(row_copy.get("official_name") or row_copy.get("name") or f"Team {tid}")
+            row_copy["official_name"] = off_name
+            row_copy["name"] = str(team_mapping.get(tid, row_copy.get("name") or off_name))
+            row_copy["gb"] = FantasyStatComparator.format_gb(row_copy.get("gb"))
+            w = int(row_copy.get("wins", 0) or 0)
+            l = int(row_copy.get("losses", 0) or 0)
+            t = int(row_copy.get("ties", 0) or 0)
+            row_copy["wins"] = w
+            row_copy["losses"] = l
+            row_copy["ties"] = t
+            row_copy["wlt"] = f"{w}-{l}-{t}"
+            rows.append(row_copy)
+        copied["standings"] = rows
+        return copied
+
+    @staticmethod
+    def _load_team_mapping(league_id: str) -> dict:
+        m_path = get_league_team_mapping_path(league_id)
+        if os.path.exists(m_path):
+            try:
+                with open(m_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def get_settled_standings_for_week(
+        self,
+        league_id: str,
+        target_week: int,
+        team_mapping: dict | None = None,
+        config: dict | None = None,
+        meta: dict | None = None,
+        now_tw: datetime | None = None,
+        comparator=None,
+    ) -> dict | None:
+        """
+        取得截至指定歷史週次 (target_week) 完賽時的累積聯賽積分排名 (League Standings)。
+        1. 若本地已存在 standings/week_{target_week}_standings.json，直接載入並套用最新 team_mapping 暱稱後回傳。
+        2. 若尚未有該週快照檔，則尋找最接近且 < target_week 的已知官方快照 (若無則從 0-0-0 開始)，
+           依序累加本地 weekly/ 各週最後一天（歷史週結算數據）的即時對戰比項勝負 W-L-T，並重算名次與 GB。
+        """
+        from src.services.fantasy_stat_toolkit import FantasyStatComparator
+
+        if target_week is None or int(target_week) < 1:
+            return None
+        target_week = int(target_week)
+        team_mapping = team_mapping if team_mapping is not None else self._load_team_mapping(league_id)
+        comp = comparator or FantasyStatComparator()
+
+        final_by_week, season_start_yahoo, season_end_yahoo, end_week, meta_obj, is_stale_meta = (
+            self._collect_current_season_weekly_entries(
+                league_id=league_id,
+                config=config,
+                meta=meta,
+                now_tw=now_tw,
+            )
+        )
+        if end_week and target_week > end_week:
+            return None
+
+        standings_dir = get_league_standings_dir(league_id)
+        exact_path = os.path.join(standings_dir, f"week_{target_week}_standings.json")
+        if os.path.exists(exact_path):
+            try:
+                with open(exact_path, "r", encoding="utf-8") as f:
+                    snap = json.load(f)
+                if isinstance(snap, dict) and snap.get("standings"):
+                    s_date = str(snap.get("scraped_date") or "")
+                    if not (season_start_yahoo and s_date and s_date < season_start_yahoo):
+                        return self._refresh_standings_names(snap, team_mapping)
+            except Exception:
+                pass
+
+        # 尋找最近且 < target_week 的已知當季快照
+        base_week = 0
+        base_records: dict[str, dict] = {}
+        if os.path.exists(standings_dir):
+            for w_cand in range(target_week - 1, 0, -1):
+                cand_path = os.path.join(standings_dir, f"week_{w_cand}_standings.json")
+                if not os.path.exists(cand_path):
+                    continue
+                try:
+                    with open(cand_path, "r", encoding="utf-8") as f:
+                        cand_snap = json.load(f)
+                    if not isinstance(cand_snap, dict) or not cand_snap.get("standings"):
+                        continue
+                    s_date = str(cand_snap.get("scraped_date") or "")
+                    if season_start_yahoo and s_date and s_date < season_start_yahoo:
+                        continue
+                    if int(cand_snap.get("completed_week") or 0) == w_cand:
+                        base_week = w_cand
+                        for r in cand_snap["standings"]:
+                            tid = str(r.get("team_id", ""))
+                            if not tid:
+                                continue
+                            off_name = str(r.get("official_name") or r.get("name") or f"Team {tid}")
+                            base_records[tid] = {
+                                "team_id": tid,
+                                "name": str(team_mapping.get(tid, off_name)),
+                                "official_name": off_name,
+                                "wins": int(r.get("wins", 0) or 0),
+                                "losses": int(r.get("losses", 0) or 0),
+                                "ties": int(r.get("ties", 0) or 0),
+                                "base_rank": int(r.get("rank") or int(tid) if tid.isdigit() else 999),
+                            }
+                        break
+                except Exception:
+                    continue
+
+        # 檢查從 base_week + 1 到 target_week 的每一週是否皆有本地歷史週結算數據
+        for w_step in range(base_week + 1, target_week + 1):
+            if w_step not in final_by_week:
+                return None
+
+        stat_categories = None if is_stale_meta else (meta_obj.get("stat_categories") or None)
+        last_yahoo_date = ""
+
+        for w_step in range(base_week + 1, target_week + 1):
+            entry = final_by_week[w_step]
+            last_yahoo_date = entry.yahoo_date
+            w_payload = entry.payload
+            matchups = self.build_matchups_from_weekly_data(w_payload, team_mapping)
+            if not matchups:
+                return None
+
+            for m in matchups:
+                t1 = m["team1"]
+                t2 = m["team2"]
+                t1_id = str(t1["team_id"])
+                t2_id = str(t2["team_id"])
+
+                for t_obj in (t1, t2):
+                    tid = str(t_obj["team_id"])
+                    if tid not in base_records:
+                        base_records[tid] = {
+                            "team_id": tid,
+                            "name": str(team_mapping.get(tid, t_obj.get("name") or f"Team {tid}")),
+                            "official_name": str(t_obj.get("official_name") or t_obj.get("name") or f"Team {tid}"),
+                            "wins": 0,
+                            "losses": 0,
+                            "ties": 0,
+                            "base_rank": int(tid) if tid.isdigit() else 999,
+                        }
+                    else:
+                        base_records[tid]["name"] = str(
+                            team_mapping.get(tid, t_obj.get("name") or base_records[tid]["official_name"])
+                        )
+                        if t_obj.get("official_name"):
+                            base_records[tid]["official_name"] = str(t_obj["official_name"])
+
+                comp_res = comp.compare_stats(
+                    t1["stats"],
+                    t2["stats"],
+                    stat_categories=stat_categories,
+                )
+                w1 = int(comp_res["wins"])
+                l1 = int(comp_res["losses"])
+                ties = int(comp_res["ties"])
+
+                base_records[t1_id]["wins"] += w1
+                base_records[t1_id]["losses"] += l1
+                base_records[t1_id]["ties"] += ties
+
+                base_records[t2_id]["wins"] += l1
+                base_records[t2_id]["losses"] += w1
+                base_records[t2_id]["ties"] += ties
+
+        ranked_rows = comp.rank_and_compute_gb(list(base_records.values()))
+        return {
+            "league_id": league_id,
+            "completed_week": target_week,
+            "scraped_date": last_yahoo_date,
+            "source": "local_weekly_backfill",
+            "standings": ranked_rows,
+        }
+
+    def backfill_historical_standings(
+        self,
+        league_id: str,
+        max_completed_week: int | None = None,
+        team_mapping: dict | None = None,
+        config: dict | None = None,
+        meta: dict | None = None,
+        now_tw: datetime | None = None,
+        overwrite: bool = False,
+    ) -> dict[int, dict]:
+        """
+        根據當季本地 weekly/ 已完賽週結算數據生成並回填過往各週 (W1 ~ max_completed_week) 的
+        standings/week_<n>_standings.json 與 standings/latest_standings.json 快照。
+        """
+        team_mapping = team_mapping if team_mapping is not None else self._load_team_mapping(league_id)
+        final_by_week, season_start_yahoo, season_end_yahoo, end_week, meta_obj, is_stale_meta = (
+            self._collect_current_season_weekly_entries(
+                league_id=league_id,
+                config=config,
+                meta=meta,
+                now_tw=now_tw,
+            )
+        )
+        if not final_by_week:
+            return {}
+
+        available_weeks = sorted(final_by_week.keys())
+        if max_completed_week is None:
+            # 若有超過 1 週的資料，預設視最新一週為進行中週次，回填至 max_week - 1；若僅有 1 週則回填該週
+            max_w = max(available_weeks)
+            max_completed_week = (max_w - 1) if max_w > 1 else max_w
+
+        standings_dir = get_league_standings_dir(league_id)
+        os.makedirs(standings_dir, exist_ok=True)
+
+        results: dict[int, dict] = {}
+        for w in range(1, int(max_completed_week) + 1):
+            w_path = os.path.join(standings_dir, f"week_{w}_standings.json")
+            if overwrite and os.path.exists(w_path):
+                try:
+                    os.remove(w_path)
+                except Exception:
+                    pass
+
+            settled = self.get_settled_standings_for_week(
+                league_id=league_id,
+                target_week=w,
+                team_mapping=team_mapping,
+                config=config,
+                meta=meta_obj,
+                now_tw=now_tw,
+            )
+            if not settled or not settled.get("standings"):
+                break
+
+            results[w] = settled
+            if overwrite or not os.path.exists(w_path):
+                with open(w_path, "w", encoding="utf-8") as f:
+                    json.dump(settled, f, ensure_ascii=False, indent=2)
+
+        if results:
+            latest_w = max(results.keys())
+            latest_payload = results[latest_w]
+            latest_path = os.path.join(standings_dir, "latest_standings.json")
+            should_write_latest = overwrite or not os.path.exists(latest_path)
+            if not should_write_latest:
+                try:
+                    with open(latest_path, "r", encoding="utf-8") as f:
+                        existing_latest = json.load(f)
+                    if int(existing_latest.get("completed_week") or 0) < latest_w:
+                        should_write_latest = True
+                except Exception:
+                    should_write_latest = True
+            if should_write_latest:
+                with open(latest_path, "w", encoding="utf-8") as f:
+                    json.dump(latest_payload, f, ensure_ascii=False, indent=2)
+
+        return results
