@@ -600,4 +600,117 @@ def test_local_standings_11_cat_league_and_week_1_live(
     mock_reply_text.assert_not_called()
 
 
+def test_help_menu_displays_local_standings_button_and_note(mocker, mock_event, mock_config):
+    from src.handlers.dispatcher import CommandDispatcher
+    from src.handlers.stats_handler import StatsHandler
+    from src.handlers.local_standings_handler import LocalStandingsHandler
+    from src.handlers.misc_handler import MiscHandler
+
+    mocker.patch("src.handlers.misc_handler.load_config", return_value={"LEAGUE_ID": "nba.l.123"})
+    mocker.patch("src.handlers.misc_handler.security_manager.is_whitelisted", return_value=False)
+
+    # 1. 同時註冊 StatsHandler (#戰績) 與 LocalStandingsHandler (#積分)
+    dispatcher = CommandDispatcher()
+    dispatcher.register(StatsHandler())
+    dispatcher.register(LocalStandingsHandler())
+    misc_handler = MiscHandler(dispatcher=dispatcher)
+    dispatcher.register(misc_handler)
+
+    mock_reply_flex = mocker.patch.object(misc_handler, "reply_flex")
+    mock_event.message.text = "#幫助"
+
+    misc_handler.execute(mock_event, mock_config)
+
+    mock_reply_flex.assert_called_once()
+    flex_dict = mock_reply_flex.call_args[0][3]
+    stats_card_str = json.dumps(flex_dict["contents"][0], ensure_ascii=False)
+    assert "聯賽積分" in stats_card_str
+    assert '"text": "#積分"' in stats_card_str
+    assert "支援輸入 #戰績W3、#積分W3 或特定日期" in stats_card_str
+
+    # 2. 僅註冊 StatsHandler (#戰績)，未註冊 LocalStandingsHandler (#積分) -> 自動隱藏聯賽積分按鈕與 #積分W3 說明
+    dispatcher_no_standings = CommandDispatcher()
+    dispatcher_no_standings.register(StatsHandler())
+    misc_no_standings = MiscHandler(dispatcher=dispatcher_no_standings)
+    dispatcher_no_standings.register(misc_no_standings)
+
+    mock_reply_flex_no = mocker.patch.object(misc_no_standings, "reply_flex")
+    misc_no_standings.execute(mock_event, mock_config)
+    mock_reply_flex_no.assert_called_once()
+    no_standings_str = json.dumps(mock_reply_flex_no.call_args[0][3]["contents"][0], ensure_ascii=False)
+    assert "聯賽積分" not in no_standings_str
+    assert "#積分" not in no_standings_str
+    assert "支援輸入 #戰績W3 或特定日期" in no_standings_str
+
+
+def test_intent_router_semantic_mention_triggers_local_standings_and_prompt_includes_rules(
+    mocker, tmp_path, mock_event, mock_config
+):
+    from src.handlers.dispatcher import CommandDispatcher
+    from src.handlers.intent_router import IntentRouter
+    from src.handlers.local_standings_handler import LocalStandingsHandler
+    from src.llm.prompts.intent_router_prompt import SYSTEM_PROMPT, CLASSIFIER_PROMPT
+
+    assert "#積分" in SYSTEM_PROMPT
+    assert "#上週積分" in SYSTEM_PROMPT
+    assert "#積分 W" in SYSTEM_PROMPT or "#積分W" in SYSTEM_PROMPT
+    assert "積分" in CLASSIFIER_PROMPT
+
+    mocker.patch("src.utils.path_utils.DATA_DIR", str(tmp_path))
+    mocker.patch("src.handlers.intent_router.load_config", return_value={"LEAGUE_ID": "nba.l.123"})
+    mocker.patch("src.handlers.local_standings_handler.load_config", return_value={"LEAGUE_ID": "nba.l.123"})
+    mocker.patch.object(LocalStandingsHandler, "_load_team_mapping", return_value={"10": "小謝", "11": "林宗"})
+
+    dispatcher = CommandDispatcher()
+    standings_handler = LocalStandingsHandler()
+    dispatcher.register(standings_handler)
+
+    router = IntentRouter(dispatcher)
+    mock_standings_exec = mocker.patch.object(standings_handler, "execute")
+
+    mock_event.source = MagicMock()
+    mock_event.source.type = "group"
+    mock_event.source.user_id = "U_test"
+
+    # 1. @bot 目前聯盟積分排名 -> LLM 解析為 #積分 -> 觸發 LocalStandingsHandler
+    mocker.patch.object(
+        router.llm_agent,
+        "analyze_intent",
+        return_value={"is_command": True, "command_text": "#積分", "reply_text": None},
+    )
+    mock_event.message.text = "@bot 目前聯盟積分排名"
+    router.route(mock_event, mock_config)
+
+    mock_standings_exec.assert_called_once()
+    assert mock_event.message.text == "#積分"
+
+    # 2. @bot 上週積分榜 -> LLM 解析為 #上週積分 -> 觸發 LocalStandingsHandler
+    mock_standings_exec.reset_mock()
+    mocker.patch.object(
+        router.llm_agent,
+        "analyze_intent",
+        return_value={"is_command": True, "command_text": "#上週積分", "reply_text": None},
+    )
+    mock_event.message.text = "@bot 上週積分榜"
+    router.route(mock_event, mock_config)
+
+    mock_standings_exec.assert_called_once()
+    assert mock_event.message.text == "#上週積分"
+
+    # 3. @bot W4積分排名 -> LLM 解析為 #積分 W4 -> 觸發 LocalStandingsHandler
+    mock_standings_exec.reset_mock()
+    mocker.patch.object(
+        router.llm_agent,
+        "analyze_intent",
+        return_value={"is_command": True, "command_text": "#積分 W4", "reply_text": None},
+    )
+    mock_event.message.text = "@bot W4積分排名"
+    router.route(mock_event, mock_config)
+
+    mock_standings_exec.assert_called_once()
+    assert mock_event.message.text == "#積分 W4"
+
+
+
+
 
