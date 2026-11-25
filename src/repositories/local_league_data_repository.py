@@ -1843,15 +1843,38 @@ class LocalLeagueDataRepository:
         team_mapping: dict | None = None,
         meta: dict | None = None,
         comparator=None,
+        temporal=None,
     ) -> tuple[list[dict] | None, int | None, bool, str | None, bool]:
         """
-        根據查詢模式解析聯賽積分排名 (League Standings)：
-        - week_mode is None: 預設 LIVE 動態查詢 (#積分)
+        根據查詢模式或 TemporalSpec 解析聯賽積分排名 (League Standings)：
+        - week_mode is None: 預設 LIVE 動態查詢 (#積分 / #本週積分)
         - week_mode == "last_week": 上週已結算查詢 (#上週積分 / #積分上週)
-        - week_mode == "specific_week": 指定週次查詢 (#積分 W<n>)
+        - week_mode == "week_offset": 相對前N週已結算查詢 (#前兩週積分 / #上上週積分)
+        - week_mode == "specific_week": 指定週次查詢 (#積分 W<n> / #第二週積分)
         回傳: (rows, resolved_week, is_live, as_of_date, is_silent_miss)
         """
         from src.services.fantasy_stat_toolkit import FantasyStatComparator
+
+        if temporal is not None:
+            if getattr(temporal, "dimension", "default") == "day":
+                return None, None, False, None, True
+            t_mode = getattr(temporal, "mode", "default")
+            if getattr(temporal, "dimension", "default") == "default" or (
+                t_mode == "week_offset" and int(getattr(temporal, "week_offset", 0) or 0) == 0
+            ):
+                week_mode = None
+                week_num = None
+            elif t_mode == "week_offset":
+                offset = int(getattr(temporal, "week_offset", 0) or 0)
+                if offset == -1:
+                    week_mode = "last_week"
+                    week_num = -1
+                else:
+                    week_mode = "week_offset"
+                    week_num = offset
+            elif t_mode == "specific_week":
+                week_mode = "specific_week"
+                week_num = int(getattr(temporal, "specific_week", 0) or 0)
 
         config = config or {}
         now_tw = now_tw or _get_now_tw()
@@ -1931,7 +1954,8 @@ class LocalLeagueDataRepository:
         if current_week is None:
             return None, None, False, None, True
 
-        if week_mode == "last_week":
+        if week_mode in ("last_week", "week_offset"):
+            offset = -1 if week_mode == "last_week" else int(week_num or -1)
             is_season_ended = bool(season_end_yahoo and base_yahoo_date > season_end_yahoo)
             if not is_season_ended and end_week and current_week >= end_week:
                 exact_snap = self._load_valid_standings_snapshot(
@@ -1945,7 +1969,10 @@ class LocalLeagueDataRepository:
                     or (latest_snap and int(latest_snap.get("completed_week") or 0) >= current_week)
                 ):
                     is_season_ended = True
-            target_week = current_week if is_season_ended else (current_week - 1)
+            if is_season_ended:
+                target_week = current_week if offset == -1 else (current_week + offset + 1)
+            else:
+                target_week = current_week + offset
             if target_week < 1 or (end_week and target_week > end_week):
                 return None, None, False, None, True
             settled = self.get_settled_standings_for_week(

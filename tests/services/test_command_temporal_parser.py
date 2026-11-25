@@ -314,3 +314,63 @@ def test_parser_nickname_containing_command_keyword():
             assert res.temporal.specific_week == expected_val
         elif expected_mode == "day_offset":
             assert res.temporal.day_offset == expected_val
+
+
+def test_parser_standings_default_and_week_dimensions_and_rejects_day_or_extra_tokens():
+    parser = CommandTemporalParser()
+
+    assert parser.parse("#積分") == ParsedCommandQuery(
+        is_valid=True,
+        command="積分",
+        target_name=None,
+        temporal=TemporalSpec(dimension="default", mode="default"),
+    )
+
+    for text, expected_mode, expected_val in [
+        ("#上週積分", "week_offset", -1),
+        ("#積分上週", "week_offset", -1),
+        ("#積分 上週", "week_offset", -1),
+        ("#前一週積分", "week_offset", -1),
+        ("#上禮拜積分", "week_offset", -1),
+        ("#前兩週積分", "week_offset", -2),
+        ("#積分前兩週", "week_offset", -2),
+        ("#積分 前兩週", "week_offset", -2),
+        ("#上上週積分", "week_offset", -2),
+        ("#兩週前積分", "week_offset", -2),
+        ("#本週積分", "week_offset", 0),
+        ("#這週積分", "week_offset", 0),
+        ("#積分W5", "specific_week", 5),
+        ("#積分 W5", "specific_week", 5),
+        ("#W5積分", "specific_week", 5),
+        ("#w5 積分", "specific_week", 5),
+        ("#積分 week 5", "specific_week", 5),
+        ("#week5積分", "specific_week", 5),
+        ("#WK5積分", "specific_week", 5),
+        ("#第5週積分", "specific_week", 5),
+        ("#第五週積分", "specific_week", 5),
+        ("#積分第五週", "specific_week", 5),
+    ]:
+        res = parser.parse(text)
+        assert res.is_valid is True, f"Failed on {text}"
+        assert res.command == "積分"
+        assert res.target_name is None
+        assert res.temporal.dimension == "week"
+        assert res.temporal.mode == expected_mode
+        if expected_mode == "week_offset":
+            assert res.temporal.week_offset == expected_val
+        else:
+            assert res.temporal.specific_week == expected_val
+
+    # #積分 拒絕日維度、拒絕多重時間條件、拒絕帶玩家名稱或雜訊
+    for invalid_text in [
+        "#昨天積分",
+        "#積分昨天",
+        "#積分 20261120",
+        "#11/20積分",
+        "#上週積分 W5",
+        "#積分 小謝",
+        "#積分 小謝 W5",
+    ]:
+        res = parser.parse(invalid_text)
+        assert res.is_valid is False, f"Expected False for {invalid_text}, got {res}"
+

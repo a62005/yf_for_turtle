@@ -97,17 +97,35 @@ def test_local_standings_handler_can_handle_and_parse_command_variants():
     handler = LocalStandingsHandler()
     assert handler.can_handle("#積分") is True
     assert handler.can_handle("  #積分  ") is True
+    assert handler.can_handle("#本週積分") is True
+    assert handler.can_handle("#這週積分") is True
     assert handler.can_handle("#上週積分") is True
     assert handler.can_handle("#積分上週") is True
     assert handler.can_handle("#積分 上週") is True
+    assert handler.can_handle("#前一週積分") is True
+    assert handler.can_handle("#上禮拜積分") is True
+    assert handler.can_handle("#前兩週積分") is True
+    assert handler.can_handle("#積分前兩週") is True
+    assert handler.can_handle("#上上週積分") is True
+    assert handler.can_handle("#兩週前積分") is True
     assert handler.can_handle("#積分 W5") is True
     assert handler.can_handle("#積分W5") is True
     assert handler.can_handle("#積分 w3") is True
     assert handler.can_handle("#W4積分") is True
     assert handler.can_handle("#w4積分") is True
     assert handler.can_handle("#W4 積分") is True
+    assert handler.can_handle("#積分 week 5") is True
+    assert handler.can_handle("#week5積分") is True
+    assert handler.can_handle("#WK5積分") is True
+    assert handler.can_handle("#第五週積分") is True
+    assert handler.can_handle("#積分第五週") is True
 
     assert handler.can_handle("#積分 亂碼") is False
+    assert handler.can_handle("#昨天積分") is False
+    assert handler.can_handle("#積分昨天") is False
+    assert handler.can_handle("#積分 20261120") is False
+    assert handler.can_handle("#上週積分 W5") is False
+    assert handler.can_handle("#積分 W0") is False
     assert handler.can_handle("#戰績") is False
     assert handler.can_handle("#比分") is False
     assert handler.can_handle("#對戰") is False
@@ -487,8 +505,8 @@ def test_local_standings_historical_queries_and_invalid_future_weeks_silent_igno
     assert [c["text"] for c in w3_rows[0]["contents"]] == ["1", "林宗", "18-9-0", "-"]
     assert [c["text"] for c in w3_rows[1]["contents"]] == ["2", "Joseph", "15-12-0", "3"]
 
-    # 2. #積分上週 / #積分 上週 / #積分 W5 -> 回傳 W5 官方結算
-    for cmd in ("#積分上週", "#積分 上週", "#積分 W5"):
+    # 2. #積分上週 / #積分 上週 / #積分 W5 / #第五週積分 / #積分 week 5 -> 回傳 W5 官方結算
+    for cmd in ("#積分上週", "#積分 上週", "#積分 W5", "#第五週積分", "#積分 week 5"):
         mock_reply_flex.reset_mock()
         mock_event.message.text = cmd
         handler.execute(mock_event, mock_config)
@@ -497,8 +515,18 @@ def test_local_standings_historical_queries_and_invalid_future_weeks_silent_igno
         assert w5_card["body"]["contents"][0]["text"] == "WEEK 5 STANDINGS"
         assert w5_card["body"]["contents"][1]["contents"][1]["text"] == "截至 W5 官方結算"
 
-    # 3. 無效週次、未來週次、或本地無快照也無法推算的歷史週次 (W0, W2, W7, W99, W15484) -> 靜默忽略不回應
-    for invalid_cmd in ("#積分 W0", "#積分 W2", "#積分 W7", "#積分 W99", "#積分 W15484"):
+    # 2b. 相對週數偏移 (#前三週積分 / #積分前三週 -> current_week 6 - 3 = W3) -> 回傳 W3 官方結算
+    for cmd in ("#前三週積分", "#積分前三週", "#上上上週積分", "#3週前積分"):
+        mock_reply_flex.reset_mock()
+        mock_event.message.text = cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_called_once()
+        w3_rel_card = mock_reply_flex.call_args[0][3]
+        assert w3_rel_card["body"]["contents"][0]["text"] == "WEEK 3 STANDINGS"
+        assert w3_rel_card["body"]["contents"][1]["contents"][1]["text"] == "截至 W3 官方結算"
+
+    # 3. 無效週次、未來週次、或本地無快照也無法推算的歷史週次 (W0, W2, W7, W99, W15484, 前四週=W2, 前十週) -> 靜默忽略不回應
+    for invalid_cmd in ("#積分 W0", "#積分 W2", "#積分 W7", "#積分 W99", "#積分 W15484", "#前四週積分", "#前十週積分"):
         mock_reply_flex.reset_mock()
         mock_reply_text.reset_mock()
         mock_event.message.text = invalid_cmd

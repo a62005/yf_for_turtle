@@ -9,6 +9,7 @@ from linebot.v3.messaging import Configuration
 from .base_handler import BaseHandler
 from src.config import load_config
 from src.repositories.local_league_data_repository import LocalLeagueDataRepository
+from src.services.command_temporal_parser import CommandTemporalParser, TemporalSpec
 from src.services.fantasy_stat_toolkit import FantasyStatComparator
 from src.utils.cache_utils import load_league_metadata
 from src.visualizer.matchup_flex_renderer import MatchupFlexRenderer
@@ -19,6 +20,8 @@ class ParsedStandingsCommand:
     is_valid: bool
     week_mode: str | None = None
     week_num: int | None = None
+    week_offset: int | None = None
+    temporal: TemporalSpec = TemporalSpec()
 
 
 def _get_now_tw() -> datetime:
@@ -28,8 +31,8 @@ def _get_now_tw() -> datetime:
 class LocalStandingsHandler(BaseHandler):
     """
     本地端聯賽積分排名查詢處理器：
-    負責處理 '#積分'（LIVE 動態）、'#上週積分' / '#積分上週'（上週已結算）
-    以及 '#積分 W<週數>' / '#積分W<週數>' / '#W<週數>積分'（指定週次）指令，
+    負責處理 '#積分'（LIVE 動態）、'#上週積分' / '#積分上週' / '#前N週積分'（歷史已結算）
+    以及 '#積分 W<週數>' / '#積分W<週數>' / '#W<週數>積分' / '#第二週積分'（指定週次）指令，
     並組裝為極簡白底 LINE Flex Message 卡片（RK | 玩家 | W-L-T | GB）。
     """
 
@@ -38,41 +41,52 @@ class LocalStandingsHandler(BaseHandler):
         repository: LocalLeagueDataRepository | None = None,
         comparator: FantasyStatComparator | None = None,
         renderer: MatchupFlexRenderer | None = None,
+        temporal_parser: CommandTemporalParser | None = None,
     ) -> None:
         super().__init__()
         self.repository = repository or LocalLeagueDataRepository()
         self.comparator = comparator or FantasyStatComparator()
         self.renderer = renderer or MatchupFlexRenderer()
+        self.temporal_parser = temporal_parser or CommandTemporalParser()
 
     @property
     def instruction_desc(self) -> str:
         return """
 - #積分：查詢包含本週最新已完賽日即時對戰比分在內的 LIVE 動態聯賽積分排名 (League Standings)。
-- #上週積分 / #積分上週：查詢截至上一週已完賽的官方結算聯賽積分排名。
-- #積分 W<週數>：查詢當季特定週次結束時的聯賽積分排名（例如：#積分 W5）。
+- #上週積分 / #積分上週 / #前兩週積分：查詢截至上週（或前N週）已完賽的官方結算聯賽積分排名。
+- #積分 W<週數> / #第二週積分：查詢當季特定週次結束時的聯賽積分排名（例如：#積分 W5、#積分 week2）。
         """
 
     def parse_command(self, user_text: str) -> ParsedStandingsCommand:
+        """
+        透過統一的 CommandTemporalParser 解析 #積分 指令。
+        - week_mode: None (當週預設 LIVE) | "last_week" (上週) | "week_offset" (前N週) | "specific_week" (W<n>)
+        """
+        if not isinstance(user_text, str):
+            return ParsedStandingsCommand(is_valid=False)
+
         text = user_text.strip()
         if not text:
             return ParsedStandingsCommand(is_valid=False)
 
-        if text == "#積分":
-            return ParsedStandingsCommand(is_valid=True, week_mode=None, week_num=None)
+        # Explicitly reject W0 / week0 as invalid command at parse stage
+        if re.search(r"(?<![A-Za-z0-9])(?:week\s*0+|wk\s*0+|w0+)(?![A-Za-z0-9])", text, re.IGNORECASE):
+            return ParsedStandingsCommand(is_valid=False)
 
-        if re.match(r"^(?:#上週積分|#積分\s*上週)$", text):
-            return ParsedStandingsCommand(is_valid=True, week_mode="last_week", week_num=None)
+        parsed = self.temporal_parser.parse(text, expected_command="積分")
+        if not parsed.is_valid or parsed.command != "積分":
+            return ParsedStandingsCommand(is_valid=False)
 
-        m_w = re.match(r"^(?:#積分\s*[wW](\d+)|#[wW](\d+)\s*積分)$", text)
-        if m_w:
-            w_str = m_w.group(1) or m_w.group(2)
-            return ParsedStandingsCommand(
-                is_valid=True,
-                week_mode="specific_week",
-                week_num=int(w_str),
-            )
+        temporal = parsed.temporal
+        week_mode, week_num, week_offset = temporal.to_weekly_query_params()
 
-        return ParsedStandingsCommand(is_valid=False)
+        return ParsedStandingsCommand(
+            is_valid=True,
+            week_mode=week_mode,
+            week_num=week_num,
+            week_offset=week_offset,
+            temporal=temporal,
+        )
 
     def can_handle(self, user_text: str) -> bool:
         return self.parse_command(user_text).is_valid
@@ -103,6 +117,7 @@ class LocalStandingsHandler(BaseHandler):
                 team_mapping=team_mapping,
                 meta=meta,
                 comparator=self.comparator,
+                temporal=parsed.temporal,
             )
             if is_silent_miss:
                 logging.info(

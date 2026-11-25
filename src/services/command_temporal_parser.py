@@ -87,13 +87,13 @@ _CHINESE_DIGITS = {
 class CommandTemporalParser:
     """
     統一指令時間維度解析器 (CommandTemporalParser)：
-    集中負責解析 `#戰績`、`#對戰`、`#比分`、`#玩家` 四大查詢指令中的：
+    集中負責解析 `#戰績`、`#對戰`、`#比分`、`#玩家`、`#積分` 五大查詢指令中的：
     - 核心功能詞 (`command`)
     - 時間維度規格 (`temporal: TemporalSpec`)
     - 目標聯賽玩家暱稱 (`target_name`)
     """
 
-    SUPPORTED_COMMANDS = ("戰績", "對戰", "比分", "玩家")
+    SUPPORTED_COMMANDS = ("戰績", "對戰", "比分", "玩家", "積分")
 
     _TEMPORAL_TOKEN_PATTERN = re.compile(
         r"""
@@ -468,6 +468,17 @@ class CommandTemporalParser:
                     return ParsedCommandQuery(
                         is_valid=True,
                         command="戰績",
+                        target_name=None,
+                        temporal=temporal,
+                    )
+
+                if cmd == "積分":
+                    if s_rem != "" or temporal.dimension == "day":
+                        matched_invalid_cmd = cmd
+                        continue
+                    return ParsedCommandQuery(
+                        is_valid=True,
+                        command="積分",
                         target_name=None,
                         temporal=temporal,
                     )
