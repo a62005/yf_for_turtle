@@ -245,24 +245,47 @@ def test_local_score_handler_can_handle_historical_week_variants(mocker, tmp_pat
     mocker.patch.object(
         LocalScoreHandler,
         "_load_team_mapping",
-        return_value={"10": "小謝", "1": "韋哥"},
+        return_value={"10": "小謝", "1": "韋哥", "3": "W3"},
     )
 
     handler = LocalScoreHandler()
-    assert handler.can_handle("#比分 W3") is True
-    assert handler.can_handle("#比分W3") is True
-    assert handler.can_handle("#比分 上週") is True
-    assert handler.can_handle("#比分上週") is True
+    # 自由語序與多元週次同義詞（有指定有效聯賽玩家名稱）-> True
     assert handler.can_handle("#比分 小謝 W4") is True
     assert handler.can_handle("#比分 小謝W4") is True
     assert handler.can_handle("#比分W4 小謝") is True
     assert handler.can_handle("#比分 w4 小謝") is True
+    assert handler.can_handle("#W4比分 小謝") is True
+    assert handler.can_handle("#比分 小謝 week 4") is True
+    assert handler.can_handle("#第四週比分 小謝") is True
     assert handler.can_handle("#比分 小謝 上週") is True
     assert handler.can_handle("#比分上週 小謝") is True
+    assert handler.can_handle("#上週比分 小謝") is True
+    assert handler.can_handle("#前兩週比分 小謝") is True
+    assert handler.can_handle("#上上週比分 小謝") is True
+    assert handler.can_handle("#比分 小謝 兩週前") is True
+
+    # 完整玩家暱稱優先匹配防呆：玩家叫 "W3"，輸入 "#比分 W3" 視為查詢玩家 "W3" 的當週數據 -> True
+    assert handler.can_handle("#比分 W3") is True
+
+    # 帶有時間詞卻未指定有效玩家名稱 -> 一律判定為不合規 False（靜默忽略）
+    assert handler.can_handle("#比分 W4") is False
+    assert handler.can_handle("#比分W4") is False
+    assert handler.can_handle("#W4比分") is False
+    assert handler.can_handle("#比分 上週") is False
+    assert handler.can_handle("#比分上週") is False
+    assert handler.can_handle("#上週比分") is False
+    assert handler.can_handle("#第二週比分") is False
+    assert handler.can_handle("#本週比分") is False
+
+    # 日維度越界與多重時間衝突 -> False（靜默忽略）
+    assert handler.can_handle("#昨天比分 小謝") is False
+    assert handler.can_handle("#比分 小謝 20261120") is False
+    assert handler.can_handle("#前一天比分 小謝") is False
+    assert handler.can_handle("#比分 小謝 上週 W4") is False
     assert handler.can_handle("#比分 路人甲 W4") is False
 
 
-def test_local_score_menu_with_week_suffix_populates_buttons(mocker, mock_event, mock_config):
+def test_local_score_temporal_without_player_or_day_dimension_silently_ignored(mocker, mock_event, mock_config):
     mocker.patch.object(
         LocalScoreHandler,
         "_load_team_mapping",
@@ -270,20 +293,21 @@ def test_local_score_menu_with_week_suffix_populates_buttons(mocker, mock_event,
     )
     handler = LocalScoreHandler()
     mock_reply_flex = mocker.patch.object(handler, "reply_flex")
+    mock_reply_text = mocker.patch.object(handler, "reply_text")
 
-    mock_event.message.text = "#比分 W3"
-    handler.execute(mock_event, mock_config)
-    mock_reply_flex.assert_called_once()
-    flex_str = json.dumps(mock_reply_flex.call_args[0][3], ensure_ascii=False)
-    assert "#比分 小謝 W3" in flex_str
-    assert "#比分 韋哥 W3" in flex_str
-
-    mock_reply_flex.reset_mock()
-    mock_event.message.text = "#比分 上週"
-    handler.execute(mock_event, mock_config)
-    mock_reply_flex.assert_called_once()
-    flex_str_lw = json.dumps(mock_reply_flex.call_args[0][3], ensure_ascii=False)
-    assert "#比分 小謝 上週" in flex_str_lw
+    for invalid_cmd in (
+        "#比分 W3",
+        "#比分 上週",
+        "#上週比分",
+        "#第二週比分",
+        "#昨天比分 小謝",
+        "#比分 小謝 20261120",
+        "#比分 小謝 W3 W4",
+    ):
+        mock_event.message.text = invalid_cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_not_called()
+        mock_reply_text.assert_not_called()
 
 
 def test_local_score_historical_week_and_last_week_uses_final_day_and_silently_ignores_missing(

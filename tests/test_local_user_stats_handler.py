@@ -25,15 +25,255 @@ def mock_config():
 def test_local_user_stats_can_handle(mocker, tmp_path):
     mocker.patch("src.utils.path_utils.DATA_DIR", str(tmp_path))
     mocker.patch("src.handlers.local_user_stats_handler.load_config", return_value={"LEAGUE_ID": "nba.l.123"})
-    mocker.patch.object(LocalUserStatsHandler, "_load_team_mapping", return_value={"1": "韋哥", "2": "Jerry"})
+    mocker.patch.object(LocalUserStatsHandler, "_load_team_mapping", return_value={"1": "韋哥", "2": "Jerry", "3": "W2"})
 
     handler = LocalUserStatsHandler()
     assert handler.can_handle("#玩家") is True
     assert handler.can_handle("#玩家 ") is True
     assert handler.can_handle("#玩家 韋哥") is True
     assert handler.can_handle("#玩家 Jerry") is True
-    assert handler.can_handle("#玩家 Jerry 20260404") is False
+    assert handler.can_handle("#玩家 jerry") is True
+
+    # 日維度歷史查詢與自由語序
+    assert handler.can_handle("#玩家 Jerry 20260404") is True
+    assert handler.can_handle("#20260404玩家 Jerry") is True
+    assert handler.can_handle("#昨天玩家 韋哥") is True
+    assert handler.can_handle("#玩家 韋哥 昨天") is True
+    assert handler.can_handle("#前兩天玩家 韋哥") is True
+    assert handler.can_handle("#玩家 韋哥 11/20") is True
+    assert handler.can_handle("#11月20日玩家 韋哥") is True
+
+    # 週維度歷史查詢與自由語序
+    assert handler.can_handle("#上週玩家 韋哥") is True
+    assert handler.can_handle("#玩家 韋哥 上週") is True
+    assert handler.can_handle("#前兩週玩家 韋哥") is True
+    assert handler.can_handle("#第二週玩家 韋哥") is True
+    assert handler.can_handle("#玩家 W2 韋哥") is True
+    assert handler.can_handle("#玩家 韋哥 week 2") is True
+
+    # 完整玩家暱稱優先防呆：玩家叫 "W2"，輸入 "#玩家 W2" 視為查詢玩家 "W2" 的當前數據
+    assert handler.can_handle("#玩家 W2") is True
+
+    # 違規靜默：帶有時間詞卻未指定有效玩家名稱，或多重時間衝突，或未知玩家
+    assert handler.can_handle("#昨天玩家") is False
+    assert handler.can_handle("#玩家 昨天") is False
+    assert handler.can_handle("#上週玩家") is False
+    assert handler.can_handle("#玩家 W5") is False
+    assert handler.can_handle("#第二週玩家") is False
+    assert handler.can_handle("#今天玩家") is False
+    assert handler.can_handle("#本週玩家") is False
+    assert handler.can_handle("#玩家 韋哥 昨天 上週") is False
     assert handler.can_handle("#玩家 詹姆斯") is False
+
+
+def test_local_user_stats_historical_day_and_week_queries_and_silence(mocker, tmp_path, mock_event, mock_config):
+    mocker.patch("src.utils.path_utils.DATA_DIR", str(tmp_path))
+    mocker.patch("src.handlers.local_user_stats_handler.load_config", return_value={"LEAGUE_ID": "nba.l.123"})
+    mocker.patch(
+        "src.handlers.local_user_stats_handler.load_league_metadata",
+        return_value={"start_date": "2026-10-19", "end_date": "2027-04-11", "end_week": 24},
+    )
+    mocker.patch.object(
+        LocalUserStatsHandler,
+        "_load_team_mapping",
+        return_value={"1": "小謝", "2": "韋哥", "3": "W2"},
+    )
+
+    # 設定當前台灣時間為 2026-11-11 15:00 (台灣 11/11 -> 美西 11/10 -> Week 4)
+    # 基準規則日為 2026-11-11：
+    # - 昨天/前一天 (-1 day): 台灣 2026-11-10 (美西 2026-11-09, Week 4)
+    # - 前天/前兩天 (-2 days): 台灣 2026-11-09 (美西 2026-11-08, Week 3 結算日)
+    # - 上週 (-1 week): Week 3 -> 該週最後一天台灣 2026-11-09 (美西 2026-11-08)
+    # - 前兩週 (-2 weeks) / 第二週 / W2 / week 2: Week 2 -> 該週最後一天台灣 2026-11-02 (美西 2026-11-01)
+    tw_tz = pytz.timezone("Asia/Taipei")
+    mocker.patch(
+        "src.handlers.local_user_stats_handler._get_now_tw",
+        return_value=tw_tz.localize(datetime(2026, 11, 11, 15, 0, 0)),
+    )
+
+    daily_dir = tmp_path / "league" / "nba" / "123" / "daily"
+    weekly_dir = tmp_path / "league" / "nba" / "123" / "weekly"
+    daily_dir.mkdir(parents=True, exist_ok=True)
+    weekly_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. W2 結算日: 美西 2026-11-01 (台灣 2026-11-02)
+    d_w2_final = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-01",
+        "week": 2,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 42, "REB": 15}},
+            {"team_id": "3", "name": "W2", "official_name": "W2 Official", "stats": {"PTS": 30, "REB": 10}},
+        ],
+    }
+    w_w2_final = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-01",
+        "week": 2,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 310, "REB": 110}},
+            {"team_id": "3", "name": "W2", "official_name": "W2 Official", "stats": {"PTS": 280, "REB": 95}},
+        ],
+    }
+    (daily_dir / "date_2026-11-01.json").write_text(json.dumps(d_w2_final), encoding="utf-8")
+    (weekly_dir / "date_2026-11-01_weekly.json").write_text(json.dumps(w_w2_final), encoding="utf-8")
+
+    # 2. W3 中間日: 美西 2026-11-05 (台灣 2026-11-06) & W3 結算日: 美西 2026-11-08 (台灣 2026-11-09)
+    d_w3_mid = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-05",
+        "week": 3,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 38, "REB": 12}},
+        ],
+    }
+    w_w3_mid = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-05",
+        "week": 3,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 190, "REB": 60}},
+        ],
+    }
+    d_w3_final = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-08",
+        "week": 3,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 55, "REB": 20}},
+        ],
+    }
+    w_w3_final = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-08",
+        "week": 3,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 450, "REB": 145}},
+        ],
+    }
+    (daily_dir / "date_2026-11-05.json").write_text(json.dumps(d_w3_mid), encoding="utf-8")
+    (weekly_dir / "date_2026-11-05_weekly.json").write_text(json.dumps(w_w3_mid), encoding="utf-8")
+    (daily_dir / "date_2026-11-08.json").write_text(json.dumps(d_w3_final), encoding="utf-8")
+    (weekly_dir / "date_2026-11-08_weekly.json").write_text(json.dumps(w_w3_final), encoding="utf-8")
+
+    # 3. W4 昨天: 美西 2026-11-09 (台灣 2026-11-10) & W4 今天: 美西 2026-11-10 (台灣 2026-11-11)
+    d_w4_yest = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-09",
+        "week": 4,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 49, "REB": 18}},
+        ],
+    }
+    w_w4_yest = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-09",
+        "week": 4,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 49, "REB": 18}},
+        ],
+    }
+    d_w4_today = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-10",
+        "week": 4,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 66, "REB": 22}},
+            {"team_id": "3", "name": "W2", "official_name": "W2 Official", "stats": {"PTS": 77, "REB": 25}},
+        ],
+    }
+    w_w4_today = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-10",
+        "week": 4,
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh Team", "stats": {"PTS": 115, "REB": 40}},
+            {"team_id": "3", "name": "W2", "official_name": "W2 Official", "stats": {"PTS": 130, "REB": 48}},
+        ],
+    }
+    (daily_dir / "date_2026-11-09.json").write_text(json.dumps(d_w4_yest), encoding="utf-8")
+    (weekly_dir / "date_2026-11-09_weekly.json").write_text(json.dumps(w_w4_yest), encoding="utf-8")
+    (daily_dir / "date_2026-11-10.json").write_text(json.dumps(d_w4_today), encoding="utf-8")
+    (weekly_dir / "date_2026-11-10_weekly.json").write_text(json.dumps(w_w4_today), encoding="utf-8")
+
+    handler = LocalUserStatsHandler()
+    mock_reply_flex = mocker.patch.object(handler, "reply_flex")
+    mock_reply_text = mocker.patch.object(handler, "reply_text")
+
+    # A. 日維度查詢：#昨天玩家 小謝 / #玩家 小謝 昨天 / #前一天玩家 小謝 -> 2026-11-10 (W4)
+    for cmd in ("#昨天玩家 小謝", "#玩家 小謝 昨天", "#前一天玩家 小謝"):
+        mock_reply_flex.reset_mock()
+        mock_event.message.text = cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_called_once()
+        bubble = mock_reply_flex.call_args[0][3]
+        assert bubble["body"]["contents"][1]["contents"][0]["text"] == "2026-11-10"
+        assert bubble["body"]["contents"][3]["contents"][0]["text"] == "W4"
+        assert "49" in json.dumps(bubble, ensure_ascii=False)
+
+    # B. 日維度查詢：指定日期 #玩家 小謝 20261106 / #11/06玩家 小謝 / #11月6日玩家 小謝 -> 2026-11-06 (W3 中間日)
+    for cmd in ("#玩家 小謝 20261106", "#11/06玩家 小謝", "#11月6日玩家 小謝"):
+        mock_reply_flex.reset_mock()
+        mock_event.message.text = cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_called_once()
+        bubble = mock_reply_flex.call_args[0][3]
+        assert bubble["body"]["contents"][1]["contents"][0]["text"] == "2026-11-06"
+        assert bubble["body"]["contents"][3]["contents"][0]["text"] == "W3"
+        b_str = json.dumps(bubble, ensure_ascii=False)
+        assert "38" in b_str and "190" in b_str
+
+    # C. 週維度查詢：#上週玩家 小謝 / #玩家 小謝 上週 -> W3 結算日 2026-11-09 (Daily PTS=55, Weekly PTS=450)
+    for cmd in ("#上週玩家 小謝", "#玩家 小謝 上週", "#前一週玩家 小謝"):
+        mock_reply_flex.reset_mock()
+        mock_event.message.text = cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_called_once()
+        bubble = mock_reply_flex.call_args[0][3]
+        assert bubble["body"]["contents"][1]["contents"][0]["text"] == "2026-11-09"
+        assert bubble["body"]["contents"][3]["contents"][0]["text"] == "W3"
+        b_str = json.dumps(bubble, ensure_ascii=False)
+        assert "55" in b_str and "450" in b_str
+
+    # D. 週維度查詢：#前兩週玩家 小謝 / #第二週玩家 小謝 / #玩家 W2 小謝 / #玩家 小謝 week 2 -> W2 結算日 2026-11-02
+    for cmd in ("#前兩週玩家 小謝", "#第二週玩家 小謝", "#玩家 W2 小謝", "#玩家 小謝 week 2"):
+        mock_reply_flex.reset_mock()
+        mock_event.message.text = cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_called_once()
+        bubble = mock_reply_flex.call_args[0][3]
+        assert bubble["body"]["contents"][1]["contents"][0]["text"] == "2026-11-02"
+        assert bubble["body"]["contents"][3]["contents"][0]["text"] == "W2"
+        b_str = json.dumps(bubble, ensure_ascii=False)
+        assert "42" in b_str and "310" in b_str
+
+    # E. 完整玩家暱稱優先防呆：玩家叫 "W2"，輸入 "#玩家 W2" 應查詢玩家 "W2" 的當前最新數據 (2026-11-11, W4, PTS=77/130)
+    mock_reply_flex.reset_mock()
+    mock_event.message.text = "#玩家 W2"
+    handler.execute(mock_event, mock_config)
+    mock_reply_flex.assert_called_once()
+    bubble_w2_player = mock_reply_flex.call_args[0][3]
+    assert bubble_w2_player["body"]["contents"][0]["contents"][0]["text"] == "W2"
+    assert bubble_w2_player["body"]["contents"][1]["contents"][0]["text"] == "2026-11-11"
+    assert bubble_w2_player["body"]["contents"][3]["contents"][0]["text"] == "W4"
+
+    # F. 查無歷史檔案、超出當季或未帶玩家名稱 -> 一律靜默忽略
+    for silent_cmd in (
+        "#昨天玩家",
+        "#上週玩家",
+        "#玩家 W5",
+        "#玩家 小謝 W99",
+        "#前十週玩家 小謝",
+        "#玩家 小謝 20260101",
+        "#玩家 小謝 20990101",
+        "#玩家 小謝 20261107",
+    ):
+        mock_reply_flex.reset_mock()
+        mock_reply_text.reset_mock()
+        mock_event.message.text = silent_cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_not_called()
+        mock_reply_text.assert_not_called()
 
 
 def test_local_user_stats_no_nickname_shows_player_list(mocker, mock_event, mock_config):

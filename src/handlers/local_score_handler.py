@@ -11,6 +11,7 @@ from linebot.v3.messaging import Configuration
 from .base_handler import BaseHandler
 from src.config import load_config
 from src.repositories.local_league_data_repository import LocalLeagueDataRepository, WeeklyFileEntry
+from src.services.command_temporal_parser import CommandTemporalParser, TemporalSpec
 from src.services.fantasy_stat_toolkit import FantasyStatComparator
 from src.utils.cache_utils import load_league_metadata
 from src.utils.path_utils import get_league_weekly_dir
@@ -25,6 +26,8 @@ class ParsedScoreCommand:
     nickname: str | None = None
     week_mode: str | None = None
     week_num: int | None = None
+    week_offset: int | None = None
+    temporal: TemporalSpec = TemporalSpec()
 
 
 def _get_now_tw() -> datetime:
@@ -34,7 +37,7 @@ def _get_now_tw() -> datetime:
 class LocalScoreHandler(BaseHandler):
     """
     本地端全聯盟模擬比分查詢處理器：
-    負責處理 '#比分'、'#比分 <玩家名稱>' 與指定週次（如 'W<週數>'、'上週'）指令，
+    負責處理 '#比分'、'#比分 <玩家名稱>' 與指定週次（如 'W<週數>'、'上週'、'前N週'、'第二週'）指令，
     從本地端 weekly JSON 檔案讀取當週即時週數據或歷史週結算數據，
     將單一玩家與聯盟內所有其他玩家逐一進行比項對決，並組裝成 LINE Flex Message 卡片。
     """
@@ -44,73 +47,61 @@ class LocalScoreHandler(BaseHandler):
         repository: LocalLeagueDataRepository | None = None,
         comparator: FantasyStatComparator | None = None,
         renderer: MatchupFlexRenderer | None = None,
+        temporal_parser: CommandTemporalParser | None = None,
     ) -> None:
         super().__init__()
         self.repository = repository or LocalLeagueDataRepository()
         self.comparator = comparator or FantasyStatComparator()
         self.renderer = renderer or MatchupFlexRenderer()
+        self.temporal_parser = temporal_parser or CommandTemporalParser()
 
     @property
     def instruction_desc(self) -> str:
         return """
 - #比分：顯示全聯盟模擬比分查詢的玩家選單。
 - #比分 <玩家名稱>：查詢特定玩家本週對上全聯盟所有人的模擬比分。
-- #比分 <玩家名稱> W<週數>：查詢特定玩家在指定週次對上全聯盟所有人的模擬比分（例如：#比分 小謝 W5）。
-- #比分 <玩家名稱> 上週：查詢特定玩家在上週對上全聯盟所有人的模擬比分。
+- #比分 <玩家名稱> W<週數> / #第二週比分 <玩家名稱>：查詢特定玩家在指定週次對上全聯盟所有人的模擬比分（例如：#比分 小謝 W5、#比分 小謝 week 2）。
+- #比分 <玩家名稱> 上週 / #上週比分 <玩家名稱>：查詢特定玩家在上週（或前N週）對上全聯盟所有人的模擬比分。
         """
 
     def parse_command(self, user_text: str) -> ParsedScoreCommand:
         """
-        解析 #比分 指令。
-        - week_mode: None (當週預設) | "last_week" (上週) | "specific_week" (W<n>)
+        透過統一的 CommandTemporalParser 解析 #比分 指令。
+        - week_mode: None (當週預設) | "last_week" (上週) | "week_offset" (前N週) | "specific_week" (W<n>)
         """
-        text = user_text.strip()
-        if not text.startswith("#比分"):
+        parsed = self.temporal_parser.parse(
+            user_text,
+            expected_command="比分",
+            nickname_validator=self._is_valid_nickname,
+        )
+        if not parsed.is_valid or parsed.command != "比分":
             return ParsedScoreCommand(is_valid=False)
 
-        rest = text[len("#比分"):].strip()
-        if not rest:
-            return ParsedScoreCommand(is_valid=True)
+        temporal = parsed.temporal
+        week_mode = None
+        week_num = None
+        week_offset = None
 
-        # 1. 檢查開頭是否為 W<數字> 或 上週
-        m_prefix_w = re.match(r"^[wW](\d+)(?:\s+(.*))?$", rest)
-        if m_prefix_w:
-            nickname = (m_prefix_w.group(2) or "").strip() or None
-            return ParsedScoreCommand(
-                is_valid=True,
-                nickname=nickname,
-                week_mode="specific_week",
-                week_num=int(m_prefix_w.group(1)),
-            )
+        if temporal.mode == "specific_week":
+            week_mode = "specific_week"
+            week_num = int(temporal.specific_week)
+        elif temporal.mode == "week_offset":
+            week_offset = int(temporal.week_offset or 0)
+            if week_offset == -1:
+                week_mode = "last_week"
+                week_num = -1
+            elif week_offset < -1:
+                week_mode = "week_offset"
+                week_num = week_offset
 
-        m_prefix_lw = re.match(r"^上週(?:\s+(.*))?$", rest)
-        if m_prefix_lw:
-            nickname = (m_prefix_lw.group(1) or "").strip() or None
-            return ParsedScoreCommand(
-                is_valid=True,
-                nickname=nickname,
-                week_mode="last_week",
-            )
-
-        # 2. 檢查結尾是否為 W<數字> 或 上週（支援有無空白，例如 "小謝 W4"、"小謝W4"、"小謝 上週"、"小謝上週"）
-        m_suffix_w = re.match(r"^(.+?)\s*[wW](\d+)$", rest)
-        if m_suffix_w and not self._is_valid_nickname(rest):
-            return ParsedScoreCommand(
-                is_valid=True,
-                nickname=m_suffix_w.group(1).strip(),
-                week_mode="specific_week",
-                week_num=int(m_suffix_w.group(2)),
-            )
-
-        m_suffix_lw = re.match(r"^(.+?)\s*上週$", rest)
-        if m_suffix_lw and not self._is_valid_nickname(rest):
-            return ParsedScoreCommand(
-                is_valid=True,
-                nickname=m_suffix_lw.group(1).strip(),
-                week_mode="last_week",
-            )
-
-        return ParsedScoreCommand(is_valid=True, nickname=rest)
+        return ParsedScoreCommand(
+            is_valid=True,
+            nickname=parsed.target_name,
+            week_mode=week_mode,
+            week_num=week_num,
+            week_offset=week_offset,
+            temporal=temporal,
+        )
 
     def _is_valid_nickname(self, nickname: str) -> bool:
         if not nickname:
@@ -132,12 +123,7 @@ class LocalScoreHandler(BaseHandler):
         )
 
     def can_handle(self, user_text: str) -> bool:
-        parsed = self.parse_command(user_text)
-        if not parsed.is_valid:
-            return False
-        if parsed.nickname is None:
-            return True
-        return self._is_valid_nickname(parsed.nickname)
+        return self.parse_command(user_text).is_valid
 
     def reply_score_player_list(
         self,
@@ -167,11 +153,12 @@ class LocalScoreHandler(BaseHandler):
         league_id: str,
         config: dict,
         now_tw: datetime,
-        week_mode: str | None,
-        week_num: int | None,
+        week_mode: str | None = None,
+        week_num: int | None = None,
+        temporal: TemporalSpec | None = None,
     ) -> tuple[dict | None, int | None, bool]:
         """
-        根據查詢模式載入對應週次的 weekly JSON 數據。
+        根據查詢模式或 TemporalSpec 載入對應週次的 weekly JSON 數據。
         回傳: (weekly_data, resolved_week, is_historical_silent_miss)
         """
         return self.repository.load_weekly_data_for_query(
@@ -181,6 +168,7 @@ class LocalScoreHandler(BaseHandler):
             week_mode=week_mode,
             week_num=week_num,
             meta=load_league_metadata(league_id) or {},
+            temporal=temporal,
         )
 
     def _enrich_teams_and_actual_opponent(
@@ -260,12 +248,7 @@ class LocalScoreHandler(BaseHandler):
             week_num = parsed.week_num
 
             if not nickname:
-                week_suffix = None
-                if week_mode == "specific_week" and week_num is not None:
-                    week_suffix = f"W{week_num}"
-                elif week_mode == "last_week":
-                    week_suffix = "上週"
-                self.reply_score_player_list(event, configuration, week_suffix=week_suffix)
+                self.reply_score_player_list(event, configuration)
                 return
 
             config = load_config()
@@ -283,6 +266,7 @@ class LocalScoreHandler(BaseHandler):
                 now_tw=now_tw,
                 week_mode=week_mode,
                 week_num=week_num,
+                temporal=parsed.temporal,
             )
             if is_silent_miss:
                 logging.info(f"[LocalScore] 本地找不到指定歷史週次 ({week_mode}={week_num}) 數據，靜默忽略。")

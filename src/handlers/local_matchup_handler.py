@@ -11,6 +11,7 @@ from linebot.v3.messaging import Configuration
 from .base_handler import BaseHandler
 from src.config import load_config
 from src.repositories.local_league_data_repository import LocalLeagueDataRepository, WeeklyFileEntry as WeeklyMatchupFileEntry
+from src.services.command_temporal_parser import CommandTemporalParser, TemporalSpec
 from src.utils.cache_utils import load_league_metadata
 from src.utils.path_utils import get_league_weekly_dir, parse_league_id
 from src.utils.time_utils import (
@@ -40,6 +41,8 @@ class ParsedMatchupCommand:
     nickname: str | None = None
     week_mode: str | None = None
     week_num: int | None = None
+    week_offset: int | None = None
+    temporal: TemporalSpec = TemporalSpec()
 
 
 def _get_now_tw() -> datetime:
@@ -49,7 +52,7 @@ def _get_now_tw() -> datetime:
 class LocalMatchupHandler(BaseHandler):
     """
     本地端對戰查詢處理器：
-    負責處理 '#對戰'、'#對戰 <玩家名稱>' 與指定週次（如 'W<週數>'、'上週'）指令，
+    負責處理 '#對戰'、'#對戰 <玩家名稱>' 與指定週次（如 'W<週數>'、'上週'、'前N週'、'第二週'）指令，
     從本地端 weekly JSON 檔案讀取當週即時對戰或歷史週結算對戰數據，
     並組裝成與原本 API 版本完全一致的 LINE Flex Message 卡片。
     """
@@ -60,6 +63,7 @@ class LocalMatchupHandler(BaseHandler):
         comparator: FantasyStatComparator | None = None,
         renderer: MatchupFlexRenderer | None = None,
         stat_toolkit: FantasyStatToolkit | None = None,
+        temporal_parser: CommandTemporalParser | None = None,
     ) -> None:
         super().__init__()
         self.pattern = re.compile(r"^#對戰(?:\s*(.+))?$")
@@ -67,68 +71,55 @@ class LocalMatchupHandler(BaseHandler):
         self.stat_toolkit = stat_toolkit or FantasyStatToolkit()
         self.comparator = comparator or FantasyStatComparator(toolkit=self.stat_toolkit)
         self.renderer = renderer or MatchupFlexRenderer(toolkit=self.stat_toolkit)
+        self.temporal_parser = temporal_parser or CommandTemporalParser()
 
     @property
     def instruction_desc(self) -> str:
         return """
 - #對戰：顯示對戰比分查詢的玩家選單。
 - #對戰 <玩家名稱>：查詢特定玩家的本週對戰比分。
-- #對戰 <玩家名稱> W<週數>：查詢特定玩家在指定週次的對戰比分（例如：#對戰 小謝 W1）。
-- #對戰 <玩家名稱> 上週：查詢特定玩家在上週的對戰比分。
+- #對戰 <玩家名稱> W<週數> / #第二週對戰 <玩家名稱>：查詢特定玩家在指定週次的對戰比分（例如：#對戰 小謝 W1、#對戰 小謝 week2）。
+- #對戰 <玩家名稱> 上週 / #上週對戰 <玩家名稱>：查詢特定玩家在上週（或前N週）的對戰比分。
         """
 
     def parse_command(self, user_text: str) -> ParsedMatchupCommand:
         """
-        解析 #對戰 指令。
-        - week_mode: None (當週預設) | "last_week" (上週) | "specific_week" (W<n>)
+        透過統一的 CommandTemporalParser 解析 #對戰 指令。
+        - week_mode: None (當週預設) | "last_week" (上週) | "week_offset" (前N週) | "specific_week" (W<n>)
         """
-        text = user_text.strip()
-        if not text.startswith("#對戰"):
+        parsed = self.temporal_parser.parse(
+            user_text,
+            expected_command="對戰",
+            nickname_validator=self._is_valid_nickname,
+        )
+        if not parsed.is_valid or parsed.command != "對戰":
             return ParsedMatchupCommand(is_valid=False)
 
-        rest = text[len("#對戰"):].strip()
-        if not rest:
-            return ParsedMatchupCommand(is_valid=True)
+        temporal = parsed.temporal
+        week_mode = None
+        week_num = None
+        week_offset = None
 
-        # 1. 檢查開頭是否為 W<數字> 或 上週
-        m_prefix_w = re.match(r"^[wW](\d+)(?:\s+(.*))?$", rest)
-        if m_prefix_w:
-            nickname = (m_prefix_w.group(2) or "").strip() or None
-            return ParsedMatchupCommand(
-                is_valid=True,
-                nickname=nickname,
-                week_mode="specific_week",
-                week_num=int(m_prefix_w.group(1)),
-            )
+        if temporal.mode == "specific_week":
+            week_mode = "specific_week"
+            week_num = int(temporal.specific_week)
+        elif temporal.mode == "week_offset":
+            week_offset = int(temporal.week_offset or 0)
+            if week_offset == -1:
+                week_mode = "last_week"
+                week_num = -1
+            elif week_offset < -1:
+                week_mode = "week_offset"
+                week_num = week_offset
 
-        m_prefix_lw = re.match(r"^上週(?:\s+(.*))?$", rest)
-        if m_prefix_lw:
-            nickname = (m_prefix_lw.group(1) or "").strip() or None
-            return ParsedMatchupCommand(
-                is_valid=True,
-                nickname=nickname,
-                week_mode="last_week",
-            )
-
-        # 2. 檢查結尾是否為 W<數字> 或 上週（支援有無空白，例如 "小謝 W1"、"小謝W1"、"小謝 上週"、"小謝上週"）
-        m_suffix_w = re.match(r"^(.+?)\s*[wW](\d+)$", rest)
-        if m_suffix_w and not self._is_valid_nickname(rest):
-            return ParsedMatchupCommand(
-                is_valid=True,
-                nickname=m_suffix_w.group(1).strip(),
-                week_mode="specific_week",
-                week_num=int(m_suffix_w.group(2)),
-            )
-
-        m_suffix_lw = re.match(r"^(.+?)\s*上週$", rest)
-        if m_suffix_lw and not self._is_valid_nickname(rest):
-            return ParsedMatchupCommand(
-                is_valid=True,
-                nickname=m_suffix_lw.group(1).strip(),
-                week_mode="last_week",
-            )
-
-        return ParsedMatchupCommand(is_valid=True, nickname=rest)
+        return ParsedMatchupCommand(
+            is_valid=True,
+            nickname=parsed.target_name,
+            week_mode=week_mode,
+            week_num=week_num,
+            week_offset=week_offset,
+            temporal=temporal,
+        )
 
     def _is_valid_nickname(self, nickname: str) -> bool:
         if not nickname:
@@ -149,12 +140,7 @@ class LocalMatchupHandler(BaseHandler):
         return False
 
     def can_handle(self, user_text: str) -> bool:
-        parsed = self.parse_command(user_text)
-        if not parsed.is_valid:
-            return False
-        if parsed.nickname is None:
-            return True
-        return self._is_valid_nickname(parsed.nickname)
+        return self.parse_command(user_text).is_valid
 
     def reply_matchup_player_list(
         self,
@@ -235,11 +221,12 @@ class LocalMatchupHandler(BaseHandler):
         league_id: str,
         config: dict,
         now_tw: datetime,
-        week_mode: str | None,
-        week_num: int | None,
+        week_mode: str | None = None,
+        week_num: int | None = None,
+        temporal: TemporalSpec | None = None,
     ) -> tuple[dict | None, int | None, bool]:
         """
-        根據查詢模式載入對應週次的 weekly JSON 數據。
+        根據查詢模式或 TemporalSpec 載入對應週次的 weekly JSON 數據。
         回傳: (weekly_data, resolved_week, is_historical_silent_miss)
         """
         return self.repository.load_weekly_data_for_query(
@@ -249,6 +236,7 @@ class LocalMatchupHandler(BaseHandler):
             week_mode=week_mode,
             week_num=week_num,
             meta=load_league_metadata(league_id) or {},
+            temporal=temporal,
         )
 
     def execute(self, event: MessageEvent, configuration: Configuration) -> None:
@@ -263,12 +251,7 @@ class LocalMatchupHandler(BaseHandler):
             week_num = parsed.week_num
 
             if not nickname:
-                week_suffix = None
-                if week_mode == "specific_week" and week_num is not None:
-                    week_suffix = f"W{week_num}"
-                elif week_mode == "last_week":
-                    week_suffix = "上週"
-                self.reply_matchup_player_list(event, configuration, week_suffix=week_suffix)
+                self.reply_player_list(event, configuration, is_matchup=True)
                 return
 
             config = load_config()
@@ -285,6 +268,7 @@ class LocalMatchupHandler(BaseHandler):
                 now_tw=now_tw,
                 week_mode=week_mode,
                 week_num=week_num,
+                temporal=parsed.temporal,
             )
             if is_silent_miss:
                 logging.info(f"[LocalMatchup] 本地找不到指定歷史週次 ({week_mode}={week_num}) 數據，靜默忽略。")
