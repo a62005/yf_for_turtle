@@ -78,21 +78,7 @@ class LocalScoreHandler(BaseHandler):
             return ParsedScoreCommand(is_valid=False)
 
         temporal = parsed.temporal
-        week_mode = None
-        week_num = None
-        week_offset = None
-
-        if temporal.mode == "specific_week":
-            week_mode = "specific_week"
-            week_num = int(temporal.specific_week)
-        elif temporal.mode == "week_offset":
-            week_offset = int(temporal.week_offset or 0)
-            if week_offset == -1:
-                week_mode = "last_week"
-                week_num = -1
-            elif week_offset < -1:
-                week_mode = "week_offset"
-                week_num = week_offset
+        week_mode, week_num, week_offset = temporal.to_weekly_query_params()
 
         return ParsedScoreCommand(
             is_valid=True,

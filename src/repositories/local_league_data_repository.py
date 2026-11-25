@@ -1219,6 +1219,31 @@ class LocalLeagueDataRepository:
                     continue
         return False
 
+    def is_team_nickname_in_local_data(
+        self,
+        league_id: str,
+        nickname: str,
+        now_tw: datetime | None = None,
+    ) -> bool:
+        """
+        檢查指定 nickname 是否存在於本地 weekly 資料夾或預設當日 daily 資料中。
+        """
+        if not league_id or not nickname:
+            return False
+        if self.is_team_nickname_in_weekly_data(league_id, nickname, now_tw=now_tw):
+            return True
+
+        n_lower = nickname.lower()
+        daily_data, _ = self.load_default_local_daily_data(league_id, now_tw=now_tw)
+        if daily_data:
+            for t in daily_data.get("team_stats", []):
+                if (
+                    str(t.get("name") or "").lower() == n_lower
+                    or str(t.get("official_name") or "").lower() == n_lower
+                ):
+                    return True
+        return False
+
     def load_local_stats_pair(
         self,
         league_id: str,
