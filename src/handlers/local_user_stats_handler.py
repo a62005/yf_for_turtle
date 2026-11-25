@@ -76,17 +76,11 @@ class LocalUserStatsHandler(BaseHandler):
         config = load_config()
         league_id = config.get("LEAGUE_ID")
         if league_id:
-            now_tw = _get_now_tw()
-            if self.repository.is_team_nickname_in_weekly_data(league_id, nickname, now_tw=now_tw):
-                return True
-            daily_data, _ = self.repository.load_default_local_daily_data(league_id, now_tw=now_tw)
-            if daily_data:
-                for t in daily_data.get("team_stats", []):
-                    if (
-                        str(t.get("name") or "").lower() == n_lower
-                        or str(t.get("official_name") or "").lower() == n_lower
-                    ):
-                        return True
+            return self.repository.is_team_nickname_in_local_data(
+                league_id,
+                nickname,
+                now_tw=_get_now_tw(),
+            )
         return False
 
     def parse_command(self, user_text: str) -> ParsedCommandQuery:

@@ -92,27 +92,7 @@ class StatsHandler(BaseHandler):
         temporal = self.parse_temporal_query(user_text)
         if temporal is None:
             return None, None
-
-        if temporal.dimension == "default":
-            return "combined", None
-        if temporal.mode == "day_offset":
-            if temporal.day_offset == 0:
-                return "combined", None
-            if temporal.day_offset == -1:
-                return "yesterday", None
-            return "day_offset", int(temporal.day_offset)
-        if temporal.mode == "specific_date":
-            return "specific_date", temporal.specific_date
-        if temporal.mode == "week_offset":
-            if temporal.week_offset == 0:
-                return "combined", None
-            if temporal.week_offset == -1:
-                return "last_week", None
-            return "week_offset", int(temporal.week_offset)
-        if temporal.mode == "specific_week":
-            return "specific_week", int(temporal.specific_week)
-
-        return None, None
+        return temporal.to_stats_command_tuple()
 
     def can_handle(self, user_text: str) -> bool:
         return self.parse_temporal_query(user_text) is not None
@@ -479,7 +459,7 @@ class StatsHandler(BaseHandler):
         if temporal is None:
             return
 
-        cmd_type, _ = self.parse_command(user_text)
+        cmd_type, _ = temporal.to_stats_command_tuple()
         if not cmd_type:
             return
 

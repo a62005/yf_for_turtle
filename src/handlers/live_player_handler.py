@@ -31,10 +31,11 @@ class LivePlayerHandler(BaseHandler):
         renderer: LivePlayerFlexRenderer | None = None,
         identity_resolver: LivePlayerIdentityResolver | None = None,
         llm_agent: LLMAgent | None = None,
+        temporal_parser: CommandTemporalParser | None = None,
     ) -> None:
         super().__init__()
         self.pattern: re.Pattern[str] = re.compile(r"^#球員\s+(.+)$")
-        self._temporal_parser = CommandTemporalParser()
+        self.temporal_parser = temporal_parser or CommandTemporalParser()
         self.fetcher = fetcher or EspnLivePlayerFetcher()
         self.renderer = renderer or LivePlayerFlexRenderer()
         self.identity_resolver = identity_resolver or LivePlayerIdentityResolver(
@@ -60,8 +61,7 @@ class LivePlayerHandler(BaseHandler):
         query_name = match.group(1).strip()
         if not query_name:
             return None
-        specs, _, has_invalid = self._temporal_parser._extract_temporal_tokens(query_name)
-        if specs or has_invalid:
+        if self.temporal_parser.contains_temporal_or_invalid_date(query_name):
             return None
         return query_name
 

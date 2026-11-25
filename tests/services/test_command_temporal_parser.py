@@ -286,3 +286,31 @@ def test_parser_matchup_score_user_stats_and_nickname_priority():
         assert res.target_name == target
         assert res.temporal.dimension == dim
         assert res.temporal.mode == mode
+
+
+def test_parser_nickname_containing_command_keyword():
+    parser = CommandTemporalParser()
+    valid_names = {"對戰王", "比分神", "超級玩家", "戰績哥"}
+    validator = lambda name: name.lower() in {n.lower() for n in valid_names}
+
+    for text, expected_cmd, expected_target, expected_mode, expected_val in [
+        ("#對戰 對戰王", "對戰", "對戰王", "default", None),
+        ("#上週對戰 對戰王", "對戰", "對戰王", "week_offset", -1),
+        ("#對戰 對戰王 上週", "對戰", "對戰王", "week_offset", -1),
+        ("#比分 比分神", "比分", "比分神", "default", None),
+        ("#第二週比分 比分神", "比分", "比分神", "specific_week", 2),
+        ("#玩家 超級玩家", "玩家", "超級玩家", "default", None),
+        ("#昨天玩家 超級玩家", "玩家", "超級玩家", "day_offset", -1),
+        ("#玩家 戰績哥 昨天", "玩家", "戰績哥", "day_offset", -1),
+    ]:
+        res = parser.parse(text, nickname_validator=validator)
+        assert res.is_valid is True, f"Failed on {text}"
+        assert res.command == expected_cmd
+        assert res.target_name == expected_target
+        assert res.temporal.mode == expected_mode
+        if expected_mode == "week_offset":
+            assert res.temporal.week_offset == expected_val
+        elif expected_mode == "specific_week":
+            assert res.temporal.specific_week == expected_val
+        elif expected_mode == "day_offset":
+            assert res.temporal.day_offset == expected_val

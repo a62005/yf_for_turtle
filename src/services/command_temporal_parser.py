@@ -20,6 +20,46 @@ class TemporalSpec:
     specific_week: int | None = None
     raw_token: str = ""
 
+    def to_weekly_query_params(self) -> tuple[str | None, int | None, int | None]:
+        """
+        將 TemporalSpec 轉換為週查詢參數 (week_mode, week_num, week_offset)。
+        - week_mode: None (當週預設) | "last_week" (上週) | "week_offset" (前N週) | "specific_week" (W<n>)
+        """
+        if self.mode == "specific_week":
+            return "specific_week", int(self.specific_week), None
+        if self.mode == "week_offset":
+            offset = int(self.week_offset or 0)
+            if offset == -1:
+                return "last_week", -1, offset
+            if offset < -1:
+                return "week_offset", offset, offset
+            return None, None, offset
+        return None, None, None
+
+    def to_stats_command_tuple(self) -> tuple[str | None, str | int | None]:
+        """
+        將 TemporalSpec 轉換為 StatsHandler 使用的 (cmd_type, arg) tuple。
+        """
+        if self.dimension == "default":
+            return "combined", None
+        if self.mode == "day_offset":
+            if self.day_offset == 0:
+                return "combined", None
+            if self.day_offset == -1:
+                return "yesterday", None
+            return "day_offset", int(self.day_offset)
+        if self.mode == "specific_date":
+            return "specific_date", self.specific_date
+        if self.mode == "week_offset":
+            if self.week_offset == 0:
+                return "combined", None
+            if self.week_offset == -1:
+                return "last_week", None
+            return "week_offset", int(self.week_offset)
+        if self.mode == "specific_week":
+            return "specific_week", int(self.specific_week)
+        return None, None
+
 
 @dataclass(frozen=True)
 class ParsedCommandQuery:
@@ -339,6 +379,18 @@ class CommandTemporalParser:
         remaining = " ".join("".join(pieces).split()).strip()
         return specs, remaining, False
 
+    def contains_temporal_or_invalid_date(self, text: str) -> bool:
+        """
+        檢查字串中是否包含任何合法時間詞或格式類似日期/時間但無效的 token。
+        供 LivePlayerHandler 等明確不支援歷史時間查詢的處理器攔截時間詞。
+        """
+        specs, _, has_invalid = self._extract_temporal_tokens(text)
+        return bool(specs) or has_invalid
+
+    def has_temporal_token(self, text: str) -> bool:
+        """contains_temporal_or_invalid_date 的別名。"""
+        return self.contains_temporal_or_invalid_date(text)
+
     def parse(
         self,
         user_text: str,
@@ -362,93 +414,101 @@ class CommandTemporalParser:
             else self.SUPPORTED_COMMANDS
         )
 
+        matched_invalid_cmd: str | None = None
+
         for cmd in commands_to_try:
-            idx = body.find(cmd)
-            if idx == -1:
-                continue
+            start = 0
+            while (idx := body.find(cmd, start)) != -1:
+                start = idx + 1
+                prefix = body[:idx].strip()
+                suffix = body[idx + len(cmd) :].strip()
 
-            prefix = body[:idx].strip()
-            suffix = body[idx + len(cmd) :].strip()
+                # 1. 若有前置片段，前置片段必須完整解析為「單一合法時間詞」且無任何殘留文字
+                prefix_specs: list[TemporalSpec] = []
+                if prefix:
+                    p_specs, p_rem, p_invalid = self._extract_temporal_tokens(prefix)
+                    if p_invalid or len(p_specs) != 1 or p_rem != "":
+                        continue
+                    prefix_specs = p_specs
 
-            # 1. 若有前置片段，前置片段必須完整解析為「單一合法時間詞」且無任何殘留文字
-            prefix_specs: list[TemporalSpec] = []
-            if prefix:
-                p_specs, p_rem, p_invalid = self._extract_temporal_tokens(prefix)
-                if p_invalid or len(p_specs) != 1 or p_rem != "":
-                    continue
-                prefix_specs = p_specs
-
-            # 2. 針對 #對戰 / #比分 / #玩家：若無前置時間詞，且後置字串整體直接命中合法玩家暱稱，優先視為該玩家之預設當前查詢
-            if (
-                cmd in ("對戰", "比分", "玩家")
-                and not prefix_specs
-                and suffix
-                and nickname_validator is not None
-                and nickname_validator(suffix)
-            ):
-                return ParsedCommandQuery(
-                    is_valid=True,
-                    command=cmd,
-                    target_name=suffix,
-                    temporal=TemporalSpec(),
-                )
-
-            # 3. 解析後置片段中的時間詞
-            s_specs, s_rem, s_invalid = self._extract_temporal_tokens(suffix)
-            if s_invalid:
-                return ParsedCommandQuery(is_valid=False, command=cmd)
-
-            all_specs = prefix_specs + s_specs
-            if len(all_specs) > 1:
-                # 單一指令包含兩個以上時間條件 -> 判定為衝突不合規
-                return ParsedCommandQuery(is_valid=False, command=cmd)
-
-            temporal = all_specs[0] if all_specs else TemporalSpec()
-
-            # 4. 依各指令領域規則驗證維度與 target_name
-            if cmd == "戰績":
-                if s_rem != "":
-                    return ParsedCommandQuery(is_valid=False, command=cmd)
-                return ParsedCommandQuery(
-                    is_valid=True,
-                    command="戰績",
-                    target_name=None,
-                    temporal=temporal,
-                )
-
-            if cmd in ("對戰", "比分"):
-                if temporal.dimension == "day":
-                    return ParsedCommandQuery(is_valid=False, command=cmd)
-
-            # 針對 對戰 / 比分 / 玩家：
-            if temporal.dimension == "default":
-                # 無任何時間詞
-                if not s_rem:
+                # 2. 針對 #對戰 / #比分 / #玩家：若無前置時間詞，且後置字串整體直接命中合法玩家暱稱，優先視為該玩家之預設當前查詢
+                if (
+                    cmd in ("對戰", "比分", "玩家")
+                    and not prefix_specs
+                    and suffix
+                    and nickname_validator is not None
+                    and nickname_validator(suffix)
+                ):
                     return ParsedCommandQuery(
                         is_valid=True,
                         command=cmd,
-                        target_name=None,
+                        target_name=suffix,
                         temporal=TemporalSpec(),
                     )
-                if nickname_validator is not None and not nickname_validator(s_rem):
-                    return ParsedCommandQuery(is_valid=False, command=cmd)
-                return ParsedCommandQuery(
-                    is_valid=True,
-                    command=cmd,
-                    target_name=s_rem,
-                    temporal=TemporalSpec(),
-                )
-            else:
-                # 明確帶有時間詞 -> 必須帶有合法的聯賽玩家暱稱
-                if not s_rem:
-                    return ParsedCommandQuery(is_valid=False, command=cmd)
-                if nickname_validator is not None and not nickname_validator(s_rem):
-                    return ParsedCommandQuery(is_valid=False, command=cmd)
-                return ParsedCommandQuery(
-                    is_valid=True,
-                    command=cmd,
-                    target_name=s_rem,
-                    temporal=temporal,
-                )
 
-        return ParsedCommandQuery(is_valid=False)
+                # 3. 解析後置片段中的時間詞
+                s_specs, s_rem, s_invalid = self._extract_temporal_tokens(suffix)
+                if s_invalid:
+                    matched_invalid_cmd = cmd
+                    continue
+
+                all_specs = prefix_specs + s_specs
+                if len(all_specs) > 1:
+                    # 單一指令包含兩個以上時間條件 -> 判定為衝突不合規
+                    matched_invalid_cmd = cmd
+                    continue
+
+                temporal = all_specs[0] if all_specs else TemporalSpec()
+
+                # 4. 依各指令領域規則驗證維度與 target_name
+                if cmd == "戰績":
+                    if s_rem != "":
+                        matched_invalid_cmd = cmd
+                        continue
+                    return ParsedCommandQuery(
+                        is_valid=True,
+                        command="戰績",
+                        target_name=None,
+                        temporal=temporal,
+                    )
+
+                if cmd in ("對戰", "比分"):
+                    if temporal.dimension == "day":
+                        matched_invalid_cmd = cmd
+                        continue
+
+                # 針對 對戰 / 比分 / 玩家：
+                if temporal.dimension == "default":
+                    # 無任何時間詞
+                    if not s_rem:
+                        return ParsedCommandQuery(
+                            is_valid=True,
+                            command=cmd,
+                            target_name=None,
+                            temporal=TemporalSpec(),
+                        )
+                    if nickname_validator is not None and not nickname_validator(s_rem):
+                        matched_invalid_cmd = cmd
+                        continue
+                    return ParsedCommandQuery(
+                        is_valid=True,
+                        command=cmd,
+                        target_name=s_rem,
+                        temporal=TemporalSpec(),
+                    )
+                else:
+                    # 明確帶有時間詞 -> 必須帶有合法的聯賽玩家暱稱
+                    if not s_rem:
+                        matched_invalid_cmd = cmd
+                        continue
+                    if nickname_validator is not None and not nickname_validator(s_rem):
+                        matched_invalid_cmd = cmd
+                        continue
+                    return ParsedCommandQuery(
+                        is_valid=True,
+                        command=cmd,
+                        target_name=s_rem,
+                        temporal=temporal,
+                    )
+
+        return ParsedCommandQuery(is_valid=False, command=matched_invalid_cmd)
