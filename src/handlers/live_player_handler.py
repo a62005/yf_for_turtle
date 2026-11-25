@@ -93,11 +93,7 @@ class LivePlayerHandler(BaseHandler):
 
         player_info = self._resolve_player_identity(query_name)
         if not player_info:
-            self.reply_text(
-                event,
-                configuration,
-                f"找不到現役 NBA 球員「{query_name}」，請嘗試輸入更清晰的名字或別稱。",
-            )
+            # 非現役 NBA 球員或查無該現役球員時，直接靜默不回覆
             return
 
         raw_game_data = self.fetcher.fetch_player_live_or_latest_game(player_info)

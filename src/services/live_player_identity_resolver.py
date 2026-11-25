@@ -165,14 +165,18 @@ class LivePlayerIdentityResolver:
             )
 
         is_known = bool(llm_res.get("is_known_player"))
+        is_retired = bool(llm_res.get("is_retired"))
         llm_en_name = str(llm_res.get("english_name") or "").strip()
         llm_zh_name = str(llm_res.get("chinese_name") or "").strip()
+
+        if is_retired:
+            return None
 
         espn_info = None
         if is_known and llm_en_name:
             espn_info = self.fetcher.search_player(llm_en_name)
 
-        # Fallback: direct ESPN search if input is already an English name or LLM isn't configured
+        # Fallback: direct ESPN search if input is already an English name and not explicitly retired
         if not espn_info and re.search(r"[A-Za-z]", raw_query):
             espn_info = self.fetcher.search_player(raw_query)
 

@@ -150,6 +150,9 @@ class EspnLivePlayerFetcher:
         for item in candidates:
             if not self._is_nba_player_item(item):
                 continue
+            # Filter out explicitly inactive/retired players
+            if item.get("isActive") is False:
+                continue
             normalized = self._normalize_player_search_item(item)
             if normalized:
                 valid_matches.append((item, normalized))
@@ -159,21 +162,10 @@ class EspnLivePlayerFetcher:
 
         # 1. Exact displayName match + active player
         for item, normalized in valid_matches:
-            is_active = item.get("isActive", True) is not False
-            if normalized["english_name"].lower() == query_lower and is_active:
-                return normalized
-
-        # 2. Exact displayName match (any status)
-        for item, normalized in valid_matches:
             if normalized["english_name"].lower() == query_lower:
                 return normalized
 
-        # 3. First active NBA player item
-        for item, normalized in valid_matches:
-            if item.get("isActive", True) is not False:
-                return normalized
-
-        # 4. Fallback to first NBA player item
+        # 2. First active NBA player item
         return valid_matches[0][1]
 
     @staticmethod

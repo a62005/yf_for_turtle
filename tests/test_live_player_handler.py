@@ -525,15 +525,11 @@ def test_live_player_handler_not_found_and_zero_attempt_stats(mocker, tmp_path):
     handler = LivePlayerHandler()
     mock_reply_text = mocker.patch.object(handler, "reply_text")
 
-    # 1. Player not found in ESPN search
+    # 1. Player not found / retired in ESPN search -> silently ignore (no reply_text)
     mocker.patch.object(handler.fetcher, "search_player", return_value=None)
     event.message.text = "#球員 UnknownGuyXYZ"
     handler.execute(event, config)
-    mock_reply_text.assert_called_once_with(
-        event,
-        config,
-        "找不到現役 NBA 球員「UnknownGuyXYZ」，請嘗試輸入更清晰的名字或別稱。",
-    )
+    mock_reply_text.assert_not_called()
 
     # 2. Zero attempts and zero turnovers calculation
     raw_zero = {

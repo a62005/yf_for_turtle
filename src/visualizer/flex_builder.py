@@ -613,17 +613,39 @@ def build_all_play_score_card(
     win_rows: list[dict],
     tie_rows: list[dict],
     loss_rows: list[dict],
+    date_str: str | None = None,
 ) -> dict:
     """Build an All-Play Score Simulation Flex Message card."""
-    header_contents = [
-        {
-            "type": "text",
-            "text": str(player_info.get("my_nickname") or ""),
-            "weight": "bold",
-            "size": "xl",
-            "color": "#111111",
+    resolved_date = str(date_str if date_str is not None else (player_info.get("date_str") or "")).strip()
+    name_node = {
+        "type": "text",
+        "text": str(player_info.get("my_nickname") or ""),
+        "weight": "bold",
+        "size": "xl",
+        "color": "#111111",
+    }
+    if resolved_date:
+        top_header_node = {
+            "type": "box",
+            "layout": "horizontal",
+            "alignItems": "baseline",
+            "contents": [
+                {**name_node, "flex": 1},
+                {
+                    "type": "text",
+                    "text": resolved_date,
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "align": "end",
+                    "flex": 0,
+                },
+            ],
         }
-    ]
+    else:
+        top_header_node = name_node
+
+    header_contents = [top_header_node]
     my_official = str(player_info.get("my_official") or "").strip()
     if my_official:
         header_contents.append(
