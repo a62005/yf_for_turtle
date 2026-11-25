@@ -175,7 +175,10 @@ def test_prompts_and_intent_router_distinguish_league_manager_vs_real_player(moc
     assert "聯賽玩家" in SYSTEM_PROMPT
     assert "真實球員" in SYSTEM_PROMPT
     assert "#球員" in SYSTEM_PROMPT
-    assert "#球員昨晚" in SYSTEM_PROMPT
+    assert "#球員昨晚" not in SYSTEM_PROMPT
+    assert "僅支援查詢當日/當週最新數據，不支援附加特定日期或週數參數" not in SYSTEM_PROMPT
+    assert "#對戰 <玩家名稱> 上週" in SYSTEM_PROMPT or "#對戰 <玩家名稱> W" in SYSTEM_PROMPT
+    assert "#玩家 <玩家名稱> 昨天" in SYSTEM_PROMPT or "#玩家 <玩家名稱> 上週" in SYSTEM_PROMPT
 
     # 2. Verify player_fuzzy_search prompt includes rich Taiwan/PTT NBA nickname mappings
     nba_prompt = get_system_prompt("nba")

@@ -8,6 +8,7 @@ from src.utils.path_utils import parse_league_id
 from src.utils.live_player_cache import get_cached_live_player, set_cached_live_player
 from src.llm.llm_agent import LLMAgent
 from src.live_api_fetcher import EspnLivePlayerFetcher
+from src.services.command_temporal_parser import CommandTemporalParser
 from src.services.live_player_identity_resolver import (
     LiveGameBoxscore,
     LivePlayerIdentityResolver,
@@ -18,8 +19,8 @@ from src.visualizer.live_player_flex_renderer import LivePlayerFlexRenderer
 
 class LivePlayerHandler(BaseHandler):
     """
-    獨立的 NBA 球員即時比賽數據指令處理器（遵循 ADR-0001 與 ADR-0002，不修改舊有 PlayerHandler）。
-    負責處理 '#球員 <球員姓名或綽號>'（以及向下相容 '#球員昨晚 <球員姓名或綽號>'），
+    獨立的 NBA 球員即時比賽數據指令處理器（遵循 ADR-0001、ADR-0002 與 ADR-0003，不修改舊有 PlayerHandler）。
+    負責處理 '#球員 <球員姓名或綽號>'（當日有比賽顯示即時數據，當日無比賽或未開打自動回退最近一場出賽數據），
     透過 LivePlayerIdentityResolver 解析球員身份、EspnLivePlayerFetcher 擷取數據，
     並交由 LivePlayerFlexRenderer 渲染 Flex Message 卡片。
     """
@@ -32,7 +33,8 @@ class LivePlayerHandler(BaseHandler):
         llm_agent: LLMAgent | None = None,
     ) -> None:
         super().__init__()
-        self.pattern: re.Pattern[str] = re.compile(r"^#球員(昨晚)?\s+(.+)$")
+        self.pattern: re.Pattern[str] = re.compile(r"^#球員\s+(.+)$")
+        self._temporal_parser = CommandTemporalParser()
         self.fetcher = fetcher or EspnLivePlayerFetcher()
         self.renderer = renderer or LivePlayerFlexRenderer()
         self.identity_resolver = identity_resolver or LivePlayerIdentityResolver(
@@ -47,25 +49,33 @@ class LivePlayerHandler(BaseHandler):
     def instruction_desc(self) -> str:
         return """
 - #球員 <球員姓名或綽號>：查詢特定 NBA 球員的即時或最新比賽數據（例如：#球員 Stephen Curry、#球員 老詹）。
-- #球員昨晚 <球員姓名或綽號>：查詢特定 NBA 球員昨晚（前一比賽日）的表現（例如：#球員昨晚 Stephen Curry）。
         """
 
-    def can_handle(self, user_text: str) -> bool:
+    def _extract_valid_query_name(self, user_text: str) -> str | None:
         if not user_text:
-            return False
-        return bool(self.pattern.match(user_text.strip()))
+            return None
+        match = self.pattern.match(user_text.strip())
+        if not match:
+            return None
+        query_name = match.group(1).strip()
+        if not query_name:
+            return None
+        specs, _, has_invalid = self._temporal_parser._extract_temporal_tokens(query_name)
+        if specs or has_invalid:
+            return None
+        return query_name
+
+    def can_handle(self, user_text: str) -> bool:
+        return self._extract_valid_query_name(user_text) is not None
 
     def _resolve_player_identity(self, nickname: str) -> PlayerIdentity | None:
         return self.identity_resolver.resolve_identity(nickname)
 
     def execute(self, event: MessageEvent, configuration: Configuration) -> None:
         user_text = (event.message.text or "").strip()
-        match = self.pattern.match(user_text)
-        if not match:
+        query_name = self._extract_valid_query_name(user_text)
+        if not query_name:
             return
-
-        prefer_previous_day = bool(match.group(1))
-        query_name = match.group(2).strip()
 
         cfg = load_config() or {}
         if isinstance(configuration, dict) and configuration.get("LEAGUE_ID"):
@@ -90,10 +100,7 @@ class LivePlayerHandler(BaseHandler):
             )
             return
 
-        raw_game_data = self.fetcher.fetch_player_live_or_latest_game(
-            player_info,
-            prefer_previous_day=prefer_previous_day,
-        )
+        raw_game_data = self.fetcher.fetch_player_live_or_latest_game(player_info)
         if not raw_game_data:
             english_name = player_info.get("english_name") or query_name
             self.reply_text(
