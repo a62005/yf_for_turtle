@@ -86,6 +86,7 @@ class MatchupFlexRenderer:
         win_rows: list[dict],
         tie_rows: list[dict],
         loss_rows: list[dict],
+        date_str: str | None = None,
     ) -> dict:
         return build_all_play_score_card(
             title=f"WEEK {week_str} ALL-PLAY",
@@ -93,6 +94,7 @@ class MatchupFlexRenderer:
             win_rows=win_rows,
             tie_rows=tie_rows,
             loss_rows=loss_rows,
+            date_str=date_str,
         )
 
     def render_standings_card(

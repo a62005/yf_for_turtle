@@ -3,7 +3,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import pytz
 from linebot.v3.webhooks import MessageEvent
 from linebot.v3.messaging import Configuration
@@ -222,6 +222,17 @@ class LocalScoreHandler(BaseHandler):
             stat_categories=stat_categories,
         )
 
+    @staticmethod
+    def _resolve_display_date(weekly_data: dict) -> str:
+        raw_date = str((weekly_data or {}).get("date") or "").strip()
+        if not raw_date:
+            return ""
+        try:
+            dt = datetime.strptime(raw_date, "%Y-%m-%d")
+            return (dt + timedelta(days=1)).strftime("%Y-%m-%d")
+        except Exception:
+            return raw_date
+
     def execute(self, event: MessageEvent, configuration: Configuration) -> None:
         try:
             user_text = event.message.text.strip()
@@ -281,9 +292,11 @@ class LocalScoreHandler(BaseHandler):
                 stat_categories=stat_categories,
             )
 
+            display_date = self._resolve_display_date(weekly_data)
             player_info = {
                 "my_nickname": my_team["name"],
                 "my_official": my_team["official_name"],
+                "date_str": display_date,
             }
             flex_dict = self.renderer.render_all_play_score_card(
                 week_str=week,
@@ -291,6 +304,7 @@ class LocalScoreHandler(BaseHandler):
                 win_rows=win_rows,
                 tie_rows=tie_rows,
                 loss_rows=loss_rows,
+                date_str=display_date,
             )
             alt_text = f"WEEK {week} ALL-PLAY - {my_team['name']}"
             self.reply_flex(event, configuration, alt_text, flex_dict)

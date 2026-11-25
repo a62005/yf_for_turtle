@@ -218,6 +218,7 @@ def test_local_score_current_week_groups_sorts_hides_empty_and_marks_actual_oppo
     flex_str = json.dumps(bubble, ensure_ascii=False)
     assert "WEEK 5 ALL-PLAY" in flex_str
     assert "小謝" in flex_str
+    assert "2026-11-23" in flex_str
     assert "姆主席萬歲" in flex_str
     # 不含全聯盟模擬戰績灰底框
     assert "全聯盟模擬戰績" not in flex_str
@@ -432,6 +433,7 @@ def test_local_score_historical_week_and_last_week_uses_final_day_and_silently_i
     assert mock_reply_flex.call_args[0][2] == "WEEK 4 ALL-PLAY - 小謝"
     flex_w4_str = json.dumps(mock_reply_flex.call_args[0][3], ensure_ascii=False)
     assert "WEEK 4 ALL-PLAY" in flex_w4_str
+    assert "2026-11-16" in flex_w4_str
     assert "⚪ 平手 (1)" in flex_w4_str
     assert "4 : 4 : 1" in flex_w4_str
     assert "⚔️ Joseph" in flex_w4_str
@@ -777,10 +779,18 @@ def test_fantasy_stat_comparator_all_play_and_matchup_flex_renderer_score_card()
         win_rows=win_rows,
         tie_rows=tie_rows,
         loss_rows=loss_rows,
+        date_str="2026-11-25",
     )
     card_str = json.dumps(card, ensure_ascii=False)
     assert "WEEK 5 ALL-PLAY" in card_str
+    assert "2026-11-25" in card_str
     assert "⚔️ Jerry" in card_str
+    header_top_row = card["body"]["contents"][1]["contents"][0]
+    assert header_top_row["type"] == "box"
+    assert header_top_row["layout"] == "horizontal"
+    assert header_top_row["contents"][0]["text"] == "小謝"
+    assert header_top_row["contents"][1]["text"] == "2026-11-25"
+    assert header_top_row["contents"][1]["align"] == "end"
 
 
 
