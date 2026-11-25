@@ -214,6 +214,8 @@ def test_local_score_current_week_groups_sorts_hides_empty_and_marks_actual_oppo
     bubble = mock_reply_flex.call_args[0][3]
     assert alt_text == "WEEK 5 ALL-PLAY - 小謝"
     assert bubble["type"] == "bubble"
+    from linebot.v3.messaging import FlexContainer
+    FlexContainer.from_json(json.dumps(bubble))
 
     flex_str = json.dumps(bubble, ensure_ascii=False)
     assert "WEEK 5 ALL-PLAY" in flex_str
@@ -788,9 +790,12 @@ def test_fantasy_stat_comparator_all_play_and_matchup_flex_renderer_score_card()
     header_top_row = card["body"]["contents"][1]["contents"][0]
     assert header_top_row["type"] == "box"
     assert header_top_row["layout"] == "horizontal"
+    assert header_top_row["alignItems"] == "flex-end"
     assert header_top_row["contents"][0]["text"] == "小謝"
     assert header_top_row["contents"][1]["text"] == "2026-11-25"
     assert header_top_row["contents"][1]["align"] == "end"
+    from linebot.v3.messaging import FlexContainer
+    FlexContainer.from_json(json.dumps(card))
 
 
 
