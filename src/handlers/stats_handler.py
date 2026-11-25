@@ -12,6 +12,7 @@ from .base_handler import BaseHandler
 # Required project imports
 from src.config import load_config
 from src.repositories.local_league_data_repository import LocalLeagueDataRepository
+from src.services.command_temporal_parser import CommandTemporalParser, TemporalSpec
 from src.utils.cache_utils import load_league_metadata
 from src.utils.time_utils import (
     get_stats_rule_date,
@@ -62,60 +63,59 @@ class StatsHandler(BaseHandler):
     若為歷史查詢（昨天 / 上週 / 特定週數 / 特定日期）且非當季或本地無現有數據，則靜默不回應。
     """
 
-    def __init__(self, repository: LocalLeagueDataRepository | None = None):
+    def __init__(
+        self,
+        repository: LocalLeagueDataRepository | None = None,
+        temporal_parser: CommandTemporalParser | None = None,
+    ):
         super().__init__()
         self.repository = repository or LocalLeagueDataRepository()
-        self.combined_pattern = re.compile(r"^#戰績$")
-        self.yesterday_pattern = re.compile(r"^#戰績\s*昨天$")
-        self.last_week_pattern = re.compile(r"^#戰績\s*上週$")
-        self.specific_week_pattern = re.compile(r"^#戰績\s*W(\d+)$", re.IGNORECASE)
-        self.specific_date_pattern = re.compile(r"^#戰績\s*(\d{8}|\d{4}-\d{2}-\d{2})$")
+        self.temporal_parser = temporal_parser or CommandTemporalParser()
 
     @property
     def instruction_desc(self) -> str:
         return """
 - #戰績：查詢當天的聯賽整體戰績（依當日比賽時間動態提供前一日或當日最新戰績）。
-- #戰績昨天：查詢昨天的聯賽整體戰績。
-- #戰績上週：查詢上週的聯賽整體戰績。
-- #戰績W<週數>：查詢當季特定週數的戰績（例如：#戰績W5 或 #戰績 W5）。
-- #戰績<年月日>：查詢當季特定日期的戰績（例如：#戰績20261120 或 #戰績 20261120）。
+- #戰績昨天 / #昨天戰績：查詢昨天（或前N天）的聯賽整體戰績。
+- #戰績上週 / #上週戰績：查詢上週（或前N週）的聯賽整體戰績。
+- #戰績W<週數> / #第二週戰績：查詢當季特定週數的戰績（例如：#戰績W5、#戰績 week2 或 #第二週戰績）。
+- #戰績<年月日>：查詢當季特定日期的戰績（例如：#戰績20261120、#20261120戰績 或 #11/20戰績）。
         """
 
+    def parse_temporal_query(self, user_text: str) -> TemporalSpec | None:
+        parsed = self.temporal_parser.parse(user_text, expected_command="戰績")
+        if not parsed.is_valid:
+            return None
+        return parsed.temporal
+
     def parse_command(self, user_text: str) -> tuple[str | None, str | int | None]:
-        text = user_text.strip()
-        if self.combined_pattern.match(text):
+        temporal = self.parse_temporal_query(user_text)
+        if temporal is None:
+            return None, None
+
+        if temporal.dimension == "default":
             return "combined", None
-        if self.yesterday_pattern.match(text):
-            return "yesterday", None
-        if self.last_week_pattern.match(text):
-            return "last_week", None
-
-        m_week = self.specific_week_pattern.match(text)
-        if m_week:
-            return "specific_week", int(m_week.group(1))
-
-        m_date = self.specific_date_pattern.match(text)
-        if m_date:
-            raw_date = m_date.group(1)
-            if "-" in raw_date:
-                try:
-                    datetime.strptime(raw_date, "%Y-%m-%d")
-                    return "specific_date", raw_date
-                except ValueError:
-                    return None, None
-            else:
-                formatted = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
-                try:
-                    datetime.strptime(formatted, "%Y-%m-%d")
-                    return "specific_date", formatted
-                except ValueError:
-                    return None, None
+        if temporal.mode == "day_offset":
+            if temporal.day_offset == 0:
+                return "combined", None
+            if temporal.day_offset == -1:
+                return "yesterday", None
+            return "day_offset", int(temporal.day_offset)
+        if temporal.mode == "specific_date":
+            return "specific_date", temporal.specific_date
+        if temporal.mode == "week_offset":
+            if temporal.week_offset == 0:
+                return "combined", None
+            if temporal.week_offset == -1:
+                return "last_week", None
+            return "week_offset", int(temporal.week_offset)
+        if temporal.mode == "specific_week":
+            return "specific_week", int(temporal.specific_week)
 
         return None, None
 
     def can_handle(self, user_text: str) -> bool:
-        cmd_type, _ = self.parse_command(user_text)
-        return cmd_type is not None
+        return self.parse_temporal_query(user_text) is not None
 
     def _resolve_target_date_and_notice(
         self,
@@ -425,8 +425,7 @@ class StatsHandler(BaseHandler):
 
     def _execute_historical_local_query(
         self,
-        cmd_type: str,
-        cmd_val: str | int | None,
+        temporal: TemporalSpec,
         event: MessageEvent,
         configuration: Configuration,
         league_id: str,
@@ -437,79 +436,20 @@ class StatsHandler(BaseHandler):
         config: dict
     ) -> None:
         """
-        處理歷史戰績查詢（#戰績昨天、#戰績上週、#戰績W<n>、#戰績<YYYYMMDD>）：
+        處理歷史戰績查詢（日維度：昨天/前N天/指定日期；週維度：上週/前N週/指定週次）：
         只限當季且僅從本地現有數據取得；若非當季或找不到對應現有數據，則靜默不回應。
         """
         meta = load_league_metadata(league_id) or {}
-        season_start_yahoo, season_end_yahoo, end_week, is_stale_meta = self._get_current_season_bounds(
+        target_date, _ = self.repository.resolve_historical_target_tw_date_and_week(
             league_id=league_id,
+            sport=sport,
+            temporal=temporal,
+            now_tw=now_tw,
             config=config,
             meta=meta,
-            now_tw=now_tw,
         )
-
-        target_date = None
-
-        if cmd_type == "specific_date":
-            target_date = str(cmd_val)
-            if not self._is_tw_date_in_current_season(target_date, now_tw, season_start_yahoo, season_end_yahoo):
-                logging.info(f"[STATS] 指定日期 {target_date} 非當季或為未來日期，靜默忽略。")
-                return
-
-        elif cmd_type == "yesterday":
-            base_rule_date = get_stats_rule_date(now_tw)
-            base_dt = datetime.strptime(base_rule_date, "%Y-%m-%d").date()
-            target_date = (base_dt - timedelta(days=1)).strftime("%Y-%m-%d")
-            if not self._is_tw_date_in_current_season(target_date, now_tw, season_start_yahoo, season_end_yahoo):
-                logging.info(f"[STATS] 昨日日期 {target_date} 非當季範圍，靜默忽略。")
-                return
-
-        elif cmd_type in ("specific_week", "last_week"):
-            entries = self._collect_current_season_entries(
-                league_id=league_id,
-                sport=sport,
-                now_tw=now_tw,
-                season_start_yahoo=season_start_yahoo,
-                season_end_yahoo=season_end_yahoo,
-                end_week=end_week,
-                meta=meta,
-                is_stale_meta=is_stale_meta,
-            )
-            if not entries:
-                logging.info(f"[STATS] 本地尚無當季任何戰績數據，靜默忽略 {cmd_type}。")
-                return
-
-            if cmd_type == "specific_week":
-                target_week = int(cmd_val)
-            else:
-                # 計算當前週數，上週 = current_week - 1
-                base_rule_date = get_stats_rule_date(now_tw)
-                base_yahoo_date = tw_date_to_yahoo_date(base_rule_date)
-                current_week = self._resolve_week_for_yahoo_date(
-                    yahoo_date_str=base_yahoo_date,
-                    payload=None,
-                    season_start_yahoo=season_start_yahoo,
-                    end_week=end_week,
-                    meta=meta,
-                    is_stale_meta=is_stale_meta,
-                )
-                if current_week is None:
-                    weeks_avail = [e["week"] for e in entries if e.get("week") is not None]
-                    current_week = max(weeks_avail) if weeks_avail else 1
-                target_week = current_week - 1
-
-            if target_week < 1 or (end_week and target_week > end_week):
-                logging.info(f"[STATS] 查詢週數 W{target_week} 超出當季範圍，靜默忽略。")
-                return
-
-            matching_dates = [e["tw_date"] for e in entries if e.get("week") == target_week]
-            if not matching_dates:
-                logging.info(f"[STATS] 本地找不到當季 W{target_week} 的戰績數據，靜默忽略。")
-                return
-
-            target_date = max(matching_dates)
-
         if not target_date:
+            logging.info(f"[STATS] 歷史查詢 ({temporal}) 超出當季範圍或本地無對應數據，靜默忽略。")
             return
 
         image_exists, filenames = self._check_and_generate_images(
@@ -535,7 +475,11 @@ class StatsHandler(BaseHandler):
 
     def execute(self, event: MessageEvent, configuration: Configuration) -> None:
         user_text = event.message.text.strip()
-        cmd_type, cmd_val = self.parse_command(user_text)
+        temporal = self.parse_temporal_query(user_text)
+        if temporal is None:
+            return
+
+        cmd_type, _ = self.parse_command(user_text)
         if not cmd_type:
             return
 
@@ -558,11 +502,10 @@ class StatsHandler(BaseHandler):
         sport, raw_id = parse_league_id(league_id)
         image_dir = get_league_image_dir(league_id)
 
-        # 若為歷史查詢指令（昨天 / 上週 / W<n> / 指定日期），走純本地當季查詢流程
+        # 若為歷史查詢指令（昨天 / 前N天 / 上週 / 前N週 / W<n> / 指定日期），走純本地當季查詢流程
         if cmd_type != "combined":
             self._execute_historical_local_query(
-                cmd_type=cmd_type,
-                cmd_val=cmd_val,
+                temporal=temporal,
                 event=event,
                 configuration=configuration,
                 league_id=league_id,

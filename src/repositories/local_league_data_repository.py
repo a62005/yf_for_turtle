@@ -556,17 +556,31 @@ class LocalLeagueDataRepository:
         league_id: str,
         config: dict,
         now_tw: datetime,
-        week_mode: str | None,
-        week_num: int | None,
+        week_mode: str | None = None,
+        week_num: int | None = None,
         meta: dict | None = None,
+        temporal=None,
     ) -> tuple[dict | None, int | None, bool]:
         """
-        根據查詢模式載入對應週次的 weekly JSON 數據。
+        根據查詢模式或 TemporalSpec 載入對應週次的 weekly JSON 數據。
         回傳: (weekly_data, resolved_week, is_historical_silent_miss)
         """
         preferred_tw_date = get_stats_rule_date(now_tw)
 
-        if week_mode is None:
+        if temporal is not None:
+            if temporal.dimension == "default" or (
+                temporal.mode == "week_offset" and (temporal.week_offset or 0) == 0
+            ):
+                week_mode = None
+                week_num = None
+            elif temporal.mode == "week_offset":
+                week_mode = "week_offset"
+                week_num = int(temporal.week_offset)
+            elif temporal.mode == "specific_week":
+                week_mode = "specific_week"
+                week_num = int(temporal.specific_week)
+
+        if week_mode is None or (week_mode == "week_offset" and (week_num or 0) == 0):
             weekly_data = self.load_local_weekly_data(
                 league_id,
                 preferred_tw_date=preferred_tw_date,
@@ -641,7 +655,13 @@ class LocalLeagueDataRepository:
         if current_week is None:
             current_week = max(e.week for e in weekly_entries)
 
-        target_week = (current_week - 1) if week_mode == "last_week" else int(week_num)
+        if week_mode == "last_week":
+            target_week = current_week - 1
+        elif week_mode == "week_offset":
+            target_week = current_week + int(week_num or -1)
+        else:
+            target_week = int(week_num)
+
         if target_week < 1 or (end_week and target_week > end_week):
             return None, None, True
 
@@ -662,6 +682,253 @@ class LocalLeagueDataRepository:
 
         matching.sort(key=lambda x: x.yahoo_date, reverse=True)
         return matching[0].payload, target_week, False
+
+    def resolve_month_day_to_tw_date(
+        self,
+        date_or_md_str: str,
+        now_tw: datetime,
+        season_start_yahoo: str | None = None,
+        season_end_yahoo: str | None = None,
+    ) -> str | None:
+        """
+        將完整日期 YYYY-MM-DD 或省略年份之 MM-DD 結合當季範圍與當前台灣時間推算為 YYYY-MM-DD。
+        若為無效日期（例如平年 02-29）則回傳 None。
+        """
+        s = (date_or_md_str or "").strip()
+        if not s:
+            return None
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            try:
+                datetime.strptime(s, "%Y-%m-%d")
+                return s
+            except ValueError:
+                return None
+
+        m = re.match(r"^(\d{2})-(\d{2})$", s)
+        if not m:
+            return None
+        month, day = int(m.group(1)), int(m.group(2))
+
+        candidate_years = []
+        if season_start_yahoo:
+            try:
+                sy = int(season_start_yahoo[:4])
+                candidate_years.extend([sy, sy + 1])
+            except Exception:
+                pass
+        if season_end_yahoo:
+            try:
+                ey = int(season_end_yahoo[:4])
+                if ey not in candidate_years:
+                    candidate_years.append(ey)
+            except Exception:
+                pass
+        for y_near in (now_tw.year, now_tw.year - 1, now_tw.year + 1):
+            if y_near not in candidate_years:
+                candidate_years.append(y_near)
+
+        valid_candidates = []
+        for y in candidate_years:
+            try:
+                dt = datetime(y, month, day)
+                cand_str = dt.strftime("%Y-%m-%d")
+                valid_candidates.append(cand_str)
+                if self.is_tw_date_in_current_season(
+                    cand_str,
+                    now_tw,
+                    season_start_yahoo,
+                    season_end_yahoo,
+                ):
+                    return cand_str
+            except ValueError:
+                continue
+
+        if valid_candidates:
+            # 若皆不在當季有效範圍內，仍回傳最接近當前年份之合法 YYYY-MM-DD 讓後續當季檢查靜默攔截
+            return valid_candidates[0]
+        return None
+
+    def resolve_historical_target_tw_date_and_week(
+        self,
+        league_id: str,
+        sport: str,
+        temporal,
+        now_tw: datetime,
+        config: dict | None = None,
+        meta: dict | None = None,
+    ) -> tuple[str | None, int | None]:
+        """
+        根據 TemporalSpec 解析歷史查詢對應的目標台灣日期 (target_tw_date) 與所屬週次 (target_week)。
+        - 日維度 (day_offset / specific_date)：計算或補齊年份為 YYYY-MM-DD，並確認在當季範圍內。
+        - 週維度 (week_offset / specific_week)：找出當季本地有效資料中屬於目標週次的最後一天（最新日期）。
+        若超出當季或本地無對應週次數據，回傳 (None, None)。
+        """
+        config = config or {}
+        if meta is None:
+            meta = load_league_metadata(league_id) or {}
+        else:
+            meta = meta or {}
+
+        season_start_yahoo, season_end_yahoo, end_week, is_stale_meta = self.get_current_season_bounds(
+            league_id=league_id,
+            config=config,
+            meta=meta,
+            now_tw=now_tw,
+        )
+
+        if temporal.dimension == "day":
+            if temporal.mode == "specific_date":
+                target_date = self.resolve_month_day_to_tw_date(
+                    temporal.specific_date or "",
+                    now_tw=now_tw,
+                    season_start_yahoo=season_start_yahoo,
+                    season_end_yahoo=season_end_yahoo,
+                )
+                if not target_date:
+                    return None, None
+            elif temporal.mode == "day_offset":
+                base_rule_date = get_stats_rule_date(now_tw)
+                base_dt = datetime.strptime(base_rule_date, "%Y-%m-%d").date()
+                offset = int(temporal.day_offset or 0)
+                target_date = (base_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+            else:
+                return None, None
+
+            if not self.is_tw_date_in_current_season(
+                target_date,
+                now_tw,
+                season_start_yahoo,
+                season_end_yahoo,
+            ):
+                return None, None
+
+            yahoo_d = tw_date_to_yahoo_date(target_date)
+            w = self.resolve_week_for_yahoo_date(
+                yahoo_date_str=yahoo_d,
+                payload=None,
+                season_start_yahoo=season_start_yahoo,
+                end_week=end_week,
+                meta=meta,
+                is_stale_meta=is_stale_meta,
+            )
+            return target_date, w
+
+        if temporal.dimension == "week":
+            entries = self.collect_current_season_entries(
+                league_id=league_id,
+                sport=sport,
+                now_tw=now_tw,
+                season_start_yahoo=season_start_yahoo,
+                season_end_yahoo=season_end_yahoo,
+                end_week=end_week,
+                meta=meta,
+                is_stale_meta=is_stale_meta,
+            )
+            if not entries:
+                return None, None
+
+            if temporal.mode == "specific_week":
+                target_week = int(temporal.specific_week or 0)
+            else:
+                base_rule_date = get_stats_rule_date(now_tw)
+                base_yahoo_date = tw_date_to_yahoo_date(base_rule_date)
+                current_week = self.resolve_week_for_yahoo_date(
+                    yahoo_date_str=base_yahoo_date,
+                    payload=None,
+                    season_start_yahoo=season_start_yahoo,
+                    end_week=end_week,
+                    meta=meta,
+                    is_stale_meta=is_stale_meta,
+                )
+                if current_week is None:
+                    weeks_avail = [e["week"] for e in entries if e.get("week") is not None]
+                    current_week = max(weeks_avail) if weeks_avail else 1
+                target_week = current_week + int(temporal.week_offset or 0)
+
+            if target_week < 1 or (end_week and target_week > end_week):
+                return None, None
+
+            matching_dates = [e["tw_date"] for e in entries if e.get("week") == target_week]
+            if not matching_dates:
+                return None, None
+
+            return max(matching_dates), target_week
+
+        return None, None
+
+    def load_historical_stats_pair_for_temporal(
+        self,
+        league_id: str,
+        temporal,
+        now_tw: datetime,
+        config: dict | None = None,
+        meta: dict | None = None,
+    ) -> tuple[dict | None, dict | None, str | None, int | None, bool]:
+        """
+        根據 TemporalSpec 載入歷史日或歷史週的 (daily_data, weekly_data, display_tw_date, resolved_week, is_silent_miss)。
+        供 LocalUserStatsHandler 或其他需要配對讀取歷史 daily + weekly JSON 的服務使用。
+        """
+        config = config or {}
+        if meta is None:
+            meta = load_league_metadata(league_id) or {}
+        else:
+            meta = meta or {}
+
+        sport, _ = parse_league_id(league_id)
+        season_start_yahoo, season_end_yahoo, end_week, is_stale_meta = self.get_current_season_bounds(
+            league_id=league_id,
+            config=config,
+            meta=meta,
+            now_tw=now_tw,
+        )
+
+        target_tw_date, target_week = self.resolve_historical_target_tw_date_and_week(
+            league_id=league_id,
+            sport=sport,
+            temporal=temporal,
+            now_tw=now_tw,
+            config=config,
+            meta=meta,
+        )
+        if not target_tw_date:
+            return None, None, None, None, True
+
+        daily_stats, weekly_stats = self.load_local_stats_pair(
+            league_id=league_id,
+            tw_date_str=target_tw_date,
+            season_start_yahoo=season_start_yahoo,
+            end_week=end_week,
+            meta=meta,
+            is_stale_meta=is_stale_meta,
+        )
+        if not daily_stats:
+            return None, None, None, None, True
+
+        file_date = daily_stats.get("date") or tw_date_to_yahoo_date(target_tw_date)
+        resolved_week = target_week or self.resolve_week_for_date(
+            league_id=league_id,
+            date_str=file_date,
+            daily_data=daily_stats,
+            config=config,
+            meta=meta,
+        )
+
+        if not weekly_stats:
+            weekly_stats = self.load_matching_weekly_data(
+                league_id=league_id,
+                daily_date=file_date,
+                target_week=resolved_week,
+                config=config,
+                meta=meta,
+            )
+
+        if weekly_stats and weekly_stats.get("week") is not None:
+            try:
+                resolved_week = int(weekly_stats["week"])
+            except (ValueError, TypeError):
+                pass
+
+        return daily_stats, weekly_stats, target_tw_date, resolved_week, False
 
     @staticmethod
     def is_daily_payload_all_zero(data: dict) -> bool:
