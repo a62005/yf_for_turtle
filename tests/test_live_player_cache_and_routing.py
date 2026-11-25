@@ -147,21 +147,25 @@ def test_live_player_handler_resolves_nickname_via_cache_llm_and_espn_calibratio
     mock_search.assert_not_called()
     mock_reply_flex.assert_called_once()
 
-    # 3. Unknown / retired player -> replies friendly error message
+    # 3. Unknown / retired player -> silently ignored (no reply_text or reply_flex)
     mock_reply_text.reset_mock()
+    mock_reply_flex.reset_mock()
     mock_llm_instance.player_fuzzy_search.return_value = {
         "is_known_player": False,
+        "is_retired": True,
         "english_name": None,
     }
     mock_search.return_value = None
 
-    event.message.text = "#球員 櫻木花道"
+    event.message.text = "#球員 張伯倫"
     handler.execute(event, config)
-    mock_reply_text.assert_called_once_with(
-        event,
-        config,
-        "找不到現役 NBA 球員「櫻木花道」，請嘗試輸入更清晰的名字或別稱。",
-    )
+    mock_reply_text.assert_not_called()
+    mock_reply_flex.assert_not_called()
+
+    # 4. Temporal draft pick query ("2026年NBA選秀第1順位狀元" / "今年第10順位") is allowed by LivePlayerHandler.can_handle
+    assert handler.can_handle("#球員 2026年NBA選秀第1順位狀元") is True
+    assert handler.can_handle("#球員 2026年NBA選秀第10順位") is True
+    assert handler.can_handle("#球員 2020年NBA選秀第1順位狀元") is True
 
 
 def test_prompts_and_intent_router_distinguish_league_manager_vs_real_player(mocker, tmp_path):

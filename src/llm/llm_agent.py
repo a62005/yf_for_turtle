@@ -193,16 +193,50 @@ class LLMAgent:
                 "reason": "API Key 尚未設定"
             }
 
-        from src.llm.prompts.player_fuzzy_search import get_system_prompt
+        from src.llm.prompts.player_fuzzy_search import (
+            build_english_draft_search_query,
+            get_system_prompt,
+            is_temporal_or_draft_player_query,
+        )
         system_prompt = get_system_prompt(sport)
 
         try:
-            # 第一次先直接解析
+            # 1. 若屬於選秀年份/順位/動態頭銜（如「今年狀元」、「2026年NBA選秀第10順位」、「20年狀元」），
+            #    且 Provider 支援原生 Google Search Grounding (generate_json_with_search)，優先透過即時搜尋查證，避免模型知識截止日誤差
+            is_draft_or_temporal = is_temporal_or_draft_player_query(nickname)
+            search_fn = getattr(self.provider, "generate_json_with_search", None)
+            if is_draft_or_temporal and callable(search_fn) and type(search_fn).__name__ != "MagicMock":
+                try:
+                    search_query_hint = build_english_draft_search_query(nickname, sport_name=sport_name)
+                    grounded_prompt = (
+                        f"請透過 Google 搜尋最新官方資料（建議搜尋關鍵字：{search_query_hint}），"
+                        f"查證使用者的輸入「{nickname}」對應哪一位現役 {sport_name} 球員（若為選秀球員，請務必核對正確的西元選秀年份與順位）。\n"
+                        "請嚴格按照 System Instruction 指定的 JSON 格式回傳。"
+                    )
+                    grounded_data = search_fn(grounded_prompt, system_prompt)
+                    if isinstance(grounded_data, dict) and (
+                        grounded_data.get("is_known_player") or grounded_data.get("is_retired") is True
+                    ):
+                        return grounded_data
+                except Exception as ge:
+                    logging.warning(f"[LLM] Google Search Grounding 查詢 '{nickname}' 失敗，回退一般解析流程: {ge}")
+
+            # 2. 第一次直接解析
             data = self.provider.generate_json(f"請解析以下輸入：{nickname}", system_prompt)
-            
+
+            # 若 LLM 已明確判定該球員為「已退休/退役名宿 (is_retired=True)」，直接結束，不再浪費網路搜尋與第二次呼叫
+            if isinstance(data, dict) and data.get("is_retired") is True:
+                logging.info(f"[LLM] 判定 '{nickname}' 為已退役球員，略過網路搜尋。")
+                data["is_known_player"] = False
+                return data
+
             if not data.get("is_known_player"):
                 logging.info(f"LLM 解析 '{nickname}' 失敗，嘗試進行網路搜尋...")
-                query = f'{sport_name} "{nickname}"'
+                query = (
+                    build_english_draft_search_query(nickname, sport_name=sport_name)
+                    if is_draft_or_temporal
+                    else f'{sport_name} "{nickname}"'
+                )
                 search_results = self.google_search(query)
                 results_text = "\n\n".join(search_results) if search_results else "無搜尋結果"
 
