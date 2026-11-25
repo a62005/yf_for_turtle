@@ -781,7 +781,7 @@ def test_espn_fetcher_pregame_and_no_game_today_gamelog_fallback(mocker):
     assert no_game_data["stats"]["PTS"] == "31"
 
 
-def test_live_player_handler_no_season_stats_and_last_night_command(mocker, tmp_path):
+def test_live_player_handler_no_season_stats_and_temporal_rejection(mocker, tmp_path):
     from unittest.mock import MagicMock
     from linebot.v3.webhooks import MessageEvent
     from linebot.v3.messaging import Configuration
@@ -801,15 +801,32 @@ def test_live_player_handler_no_season_stats_and_last_night_command(mocker, tmp_
     config = MagicMock(spec=Configuration)
 
     handler = LivePlayerHandler()
-    assert handler.can_handle("#球員昨晚 Stephen Curry") is True
+    assert "#球員昨晚" not in handler.instruction_desc
+    assert handler.can_handle("#球員 Stephen Curry") is True
+    assert handler.can_handle("#球員昨晚 Stephen Curry") is False
+    assert handler.can_handle("#昨天球員 Stephen Curry") is False
+    assert handler.can_handle("#球員 昨天 Stephen Curry") is False
+    assert handler.can_handle("#球員 Stephen Curry 昨天") is False
+    assert handler.can_handle("#球員 上週 Stephen Curry") is False
+    assert handler.can_handle("#球員 Stephen Curry W2") is False
+    assert handler.can_handle("#球員 20261120 Stephen Curry") is False
 
     mock_reply_text = mocker.patch.object(handler, "reply_text")
     mock_reply_flex = mocker.patch.object(handler, "reply_flex")
 
-    # 1. Player has no active game stats at all this season
-    pac_tz = pytz.timezone("US/Pacific")
-    now_pac = pac_tz.localize(datetime(2026, 11, 24, 20, 0, 0))
+    # 1. Temporal variants are silently ignored even if execute() is called directly
+    for invalid_cmd in [
+        "#球員昨晚 Stephen Curry",
+        "#昨天球員 Stephen Curry",
+        "#球員 昨天 Stephen Curry",
+        "#球員 Stephen Curry 昨天",
+    ]:
+        event.message.text = invalid_cmd
+        handler.execute(event, config)
+    mock_reply_text.assert_not_called()
+    mock_reply_flex.assert_not_called()
 
+    # 2. Player has no active game stats at all this season
     def side_effect_empty(url, params=None, timeout=10):
         resp = mocker.MagicMock()
         resp.status_code = 200
@@ -839,97 +856,62 @@ def test_live_player_handler_no_season_stats_and_last_night_command(mocker, tmp_
     )
     mock_reply_flex.assert_not_called()
 
-    # 2. '#球員昨晚 <球員姓名>' anchors target date to now_pacific.date() - 1 day
+    # 3. '#球員 <球員姓名>' automatically falls back to latest game from gamelog when today has no game
     mock_reply_text.reset_mock()
-    requested_urls: list[str] = []
-    scoreboard_yesterday = {
-        "events": [
-            {
+    gamelog_payload = {
+        "labels": [
+            "MIN", "FG", "FG%", "3PT", "3P%", "FT", "FT%",
+            "REB", "AST", "BLK", "STL", "PF", "TO", "PTS",
+        ],
+        "events": {
+            "401704799": {
                 "id": "401704799",
-                "competitions": [
+                "gameDate": "2026-11-23T00:00:00.000+00:00",
+                "score": "120-109",
+                "gameResult": "W",
+                "opponent": {"id": "3", "abbreviation": "NOP"},
+            }
+        },
+        "seasonTypes": [
+            {
+                "categories": [
                     {
-                        "status": {
-                            "period": 4,
-                            "displayClock": "0.0",
-                            "type": {"state": "post", "shortDetail": "Final"},
-                        },
-                        "competitors": [
-                            {"team": {"id": "9", "abbreviation": "GSW"}, "score": "120"},
-                            {"team": {"id": "3", "abbreviation": "NOP"}, "score": "109"},
+                        "type": "event",
+                        "events": [
+                            {
+                                "eventId": "401704799",
+                                "stats": [
+                                    "34", "13-22", "59.1", "7-13", "53.8", "5-5", "100.0",
+                                    "6", "7", "0", "2", "1", "2", "38",
+                                ],
+                            }
                         ],
                     }
-                ],
+                ]
             }
-        ]
-    }
-    summary_yesterday = {
-        "boxscore": {
-            "players": [
-                {
-                    "team": {"id": "9", "abbreviation": "GSW"},
-                    "statistics": [
-                        {
-                            "labels": [
-                                "MIN", "FG", "3PT", "FT", "OREB", "DREB",
-                                "REB", "AST", "STL", "BLK", "TO", "PF", "+/-", "PTS",
-                            ],
-                            "athletes": [
-                                {
-                                    "athlete": {"id": "3975", "displayName": "Stephen Curry"},
-                                    "didNotPlay": False,
-                                    "stats": [
-                                        "34", "13-22", "7-13", "5-5", "1", "5",
-                                        "6", "7", "2", "0", "2", "1", "+14", "38",
-                                    ],
-                                }
-                            ],
-                        }
-                    ],
-                }
-            ]
-        }
+        ],
     }
 
-    def side_effect_yesterday(url, params=None, timeout=10):
-        requested_urls.append(url)
+    def side_effect_no_game_today(url, params=None, timeout=10):
         resp = mocker.MagicMock()
         resp.status_code = 200
         if "scoreboard" in url:
-            resp.json.return_value = scoreboard_yesterday
-        elif "summary" in url:
-            resp.json.return_value = summary_yesterday
+            resp.json.return_value = {"events": []}
+        elif "gamelog" in url:
+            resp.json.return_value = gamelog_payload
         return resp
 
-    mocker.patch("src.live_api_fetcher.requests.get", side_effect=side_effect_yesterday)
+    mocker.patch("src.live_api_fetcher.requests.get", side_effect=side_effect_no_game_today)
+    spy_fetch = mocker.spy(handler.fetcher, "fetch_player_live_or_latest_game")
 
-    yesterday_data = handler.fetcher.fetch_player_live_or_latest_game(
-        {
-            "athlete_id": "3975",
-            "english_name": "Stephen Curry",
-            "team_id": "9",
-            "team_abbr": "GSW",
-        },
-        prefer_previous_day=True,
-        now_pacific=now_pac,
-    )
-    assert any("dates=20261123" in u for u in requested_urls)
-    assert yesterday_data is not None
-    assert yesterday_data["game_date"] == "2026-11-23"
-    assert yesterday_data["score_text"] == "GSW 120 : 109 NOP"
-    assert yesterday_data["stats"]["3PT"] == "7"
-    assert yesterday_data["stats"]["PTS"] == "38"
-
-    # Also verify LivePlayerHandler.execute with '#球員昨晚 Stephen Curry' passes prefer_previous_day=True
-    spy_fetch = mocker.patch.object(
-        handler.fetcher,
-        "fetch_player_live_or_latest_game",
-        return_value=yesterday_data,
-    )
-    event.message.text = "#球員昨晚 Stephen Curry"
+    event.message.text = "#球員 Stephen Curry"
     handler.execute(event, config)
     spy_fetch.assert_called_once()
-    assert spy_fetch.call_args.kwargs.get("prefer_previous_day") is True
+    assert "prefer_previous_day" not in spy_fetch.call_args.kwargs
     mock_reply_flex.assert_called_once()
+    flex_bubble = mock_reply_flex.call_args[0][3]
+    assert flex_bubble["body"]["contents"][0]["contents"][0]["text"] == "Stephen Curry"
+    assert flex_bubble["body"]["contents"][3]["contents"][0]["contents"][0]["text"] == "2026-11-23"
 
 
 def test_search_player_exact_match_and_recent_scoreboard_fallback(mocker):
