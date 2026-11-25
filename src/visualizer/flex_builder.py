@@ -628,7 +628,7 @@ def build_all_play_score_card(
         top_header_node = {
             "type": "box",
             "layout": "horizontal",
-            "alignItems": "baseline",
+            "alignItems": "flex-end",
             "contents": [
                 {**name_node, "flex": 1},
                 {
