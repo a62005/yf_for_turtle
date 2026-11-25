@@ -1,5 +1,6 @@
 import re
 import os
+import copy
 import logging
 import json
 from datetime import datetime
@@ -55,7 +56,7 @@ class MiscHandler(BaseHandler):
                         },
                         {
                             "type": "text",
-                            "text": "支援輸入 #戰績W3 或特定日期",
+                            "text": "支援輸入 #戰績W3、#積分W3 或特定日期",
                             "size": "xs",
                             "color": "#777777",
                             "wrap": True
@@ -94,6 +95,16 @@ class MiscHandler(BaseHandler):
                                         "label": "上週戰績",
                                         "text": "#戰績上週"
                                     }
+                                },
+                                {
+                                    "type": "button",
+                                    "style": "secondary",
+                                    "height": "sm",
+                                    "action": {
+                                        "type": "message",
+                                        "label": "聯賽積分",
+                                        "text": "#積分"
+                                    }
                                 }
                             ]
                         }
@@ -129,7 +140,7 @@ class MiscHandler(BaseHandler):
                         },
                         {
                             "type": "text",
-                            "text": "※ 球員數據請直接在對話框輸入：\n#球員 球員名字 (例：#球員 老詹)",
+                            "text": "支援點擊選單或輸入 #對戰 [暱稱]、#比分 [暱稱]、#玩家 [暱稱]、#球員 [姓名]",
                             "size": "xs",
                             "color": "#777777",
                             "wrap": True
@@ -147,6 +158,16 @@ class MiscHandler(BaseHandler):
                                         "type": "message",
                                         "label": "即時對決",
                                         "text": "#對戰"
+                                    }
+                                },
+                                {
+                                    "type": "button",
+                                    "style": "secondary",
+                                    "height": "sm",
+                                    "action": {
+                                        "type": "message",
+                                        "label": "全聯盟比分",
+                                        "text": "#比分"
                                     }
                                 },
                                 {
@@ -301,7 +322,8 @@ class MiscHandler(BaseHandler):
         ]
     }
 
-    def __init__(self):
+    def __init__(self, dispatcher=None):
+        self.dispatcher = dispatcher
         self.pattern = re.compile(r"^#(?:開季|選秀|獎金|幫助|幫忙|更多|[hH][eE][lL][pP])$")
 
     @property
@@ -573,6 +595,122 @@ class MiscHandler(BaseHandler):
                 )
             )
 
+    def _is_command_registered(self, cmd_text: str) -> bool:
+        dispatcher = getattr(self, "dispatcher", None)
+        if dispatcher is None:
+            return True
+        if hasattr(dispatcher, "is_command_registered"):
+            return dispatcher.is_command_registered(cmd_text)
+        return True
+
+    def _filter_help_card(self, card_data: dict, league_id: str | None) -> dict | None:
+        card = copy.deepcopy(card_data)
+        body = card.get("body", {})
+        contents = body.get("contents", [])
+        if not contents:
+            return None
+
+        new_contents = []
+        remaining_button_cmds = []
+        kept_command_notes = 0
+        had_buttons_or_cmd_notes = False
+
+        for item in contents:
+            item_type = item.get("type")
+            if item_type == "box" and "contents" in item:
+                sub_items = item.get("contents", [])
+                has_buttons = any(sub.get("type") == "button" for sub in sub_items)
+                if has_buttons:
+                    had_buttons_or_cmd_notes = True
+                    filtered_btns = []
+                    for btn in sub_items:
+                        if btn.get("type") != "button":
+                            filtered_btns.append(btn)
+                            continue
+                        cmd_text = btn.get("action", {}).get("text", "")
+                        if not league_id and cmd_text == "#設置玩家暱稱":
+                            continue
+                        if cmd_text and not self._is_command_registered(cmd_text):
+                            continue
+                        filtered_btns.append(btn)
+                        if cmd_text:
+                            remaining_button_cmds.append(cmd_text)
+                    if filtered_btns:
+                        item["contents"] = filtered_btns
+                        new_contents.append(item)
+                else:
+                    new_contents.append(item)
+            elif item_type == "text":
+                text_val = item.get("text", "")
+                if "#戰績" in text_val or "#積分" in text_val:
+                    had_buttons_or_cmd_notes = True
+                    has_stats = self._is_command_registered("#戰績W3")
+                    has_standings = self._is_command_registered("#積分W3")
+                    if not (has_stats or has_standings):
+                        continue
+                    if has_stats and has_standings:
+                        item["text"] = "支援輸入 #戰績W3、#積分W3 或特定日期"
+                    elif has_stats:
+                        item["text"] = "支援輸入 #戰績W3 或特定日期"
+                    else:
+                        item["text"] = "支援輸入 #積分W3"
+                    kept_command_notes += 1
+                elif "#對戰" in text_val or "#玩家" in text_val or "#比分" in text_val:
+                    had_buttons_or_cmd_notes = True
+                    has_m = self._is_command_registered("#對戰")
+                    has_s = self._is_command_registered("#比分")
+                    has_u = self._is_command_registered("#玩家")
+                    has_p = self._is_command_registered("#球員 老詹")
+                    if not (has_m or has_s or has_u or has_p):
+                        continue
+                    active_notes = []
+                    if has_m:
+                        active_notes.append("#對戰 [暱稱]")
+                    if has_s:
+                        active_notes.append("#比分 [暱稱]")
+                    if has_u:
+                        active_notes.append("#玩家 [暱稱]")
+                    if has_p:
+                        active_notes.append("#球員 [姓名]")
+                    item["text"] = "支援點擊選單或輸入 " + "、".join(active_notes)
+                    kept_command_notes += 1
+                elif "#球員" in text_val:
+                    had_buttons_or_cmd_notes = True
+                    if not self._is_command_registered("#球員 老詹"):
+                        continue
+                    kept_command_notes += 1
+                elif "選秀與開季" in text_val:
+                    had_buttons_or_cmd_notes = True
+                    if not (self._is_command_registered("#選秀") or self._is_command_registered("#開季")):
+                        continue
+                    kept_command_notes += 1
+                new_contents.append(item)
+            else:
+                new_contents.append(item)
+
+        if had_buttons_or_cmd_notes and not remaining_button_cmds and kept_command_notes == 0:
+            return None
+
+        # 動態調整「玩家與對戰」卡片標題與副標題（若部分指令未註冊）
+        for item in new_contents:
+            if item.get("type") == "box" and "contents" in item:
+                sub_items = item.get("contents", [])
+                if len(sub_items) >= 2 and sub_items[0].get("type") == "text" and "玩家與對戰" in sub_items[0].get("text", ""):
+                    has_matchup = "#對戰" in remaining_button_cmds or "#比分" in remaining_button_cmds
+                    has_user = "#玩家" in remaining_button_cmds
+                    if has_user and not has_matchup:
+                        sub_items[0]["text"] = "⚔️ 玩家數據"
+                        sub_items[1]["text"] = "查詢玩家當日與當週數據"
+                    elif has_matchup and not has_user:
+                        sub_items[0]["text"] = "⚔️ 即時對戰"
+                        sub_items[1]["text"] = "查詢本週即時比分"
+                    elif not has_matchup and not has_user:
+                        sub_items[0]["text"] = "⚔️ 球員數據"
+                        sub_items[1]["text"] = "查詢球員即時比賽表現"
+
+        body["contents"] = new_contents
+        return card
+
     def _handle_help(self, event: MessageEvent, configuration: Configuration) -> None:
         user_id = event.source.user_id if event.source and hasattr(event.source, "user_id") else None
         is_admin = security_manager.is_whitelisted(user_id)
@@ -611,21 +749,9 @@ class MiscHandler(BaseHandler):
                     raise FileNotFoundError(f"Card file not found: {file_path}")
                 with open(file_path, "r", encoding="utf-8") as f:
                     card_data = json.load(f)
-                    
-                    if not league_id and card_file == "card_4_admin.json":
-                        body = card_data.get("body", {})
-                        contents = body.get("contents", [])
-                        for container in contents:
-                            if container.get("type") == "box" and "contents" in container:
-                                btn_list = container["contents"]
-                                filtered_btns = []
-                                for btn in btn_list:
-                                    if btn.get("type") == "button" and btn.get("action", {}).get("text") == "#設置玩家暱稱":
-                                        continue
-                                    filtered_btns.append(btn)
-                                container["contents"] = filtered_btns
-                                
-                    bubbles.append(card_data)
+                filtered_card = self._filter_help_card(card_data, league_id)
+                if filtered_card is not None:
+                    bubbles.append(filtered_card)
                     
             carousel_dict = {
                 "type": "carousel",
@@ -633,23 +759,45 @@ class MiscHandler(BaseHandler):
             }
         except Exception as e:
             logging.warning(f"[MiscHandler] 載入 Flex 幫助選單失敗: {e}，改用內建預設值 Fallback。")
-            if not league_id:
-                carousel_dict = self.DEFAULT_HELP_FLEX_NO_LEAGUE
-            else:
-                carousel_dict = self.DEFAULT_HELP_FLEX
+            raw_fallback = self.DEFAULT_HELP_FLEX_NO_LEAGUE if not league_id else self.DEFAULT_HELP_FLEX
+            fallback_bubbles = []
+            for card_data in raw_fallback.get("contents", []):
+                filtered_card = self._filter_help_card(card_data, league_id)
+                if filtered_card is not None:
+                    fallback_bubbles.append(filtered_card)
+            carousel_dict = {
+                "type": "carousel",
+                "contents": fallback_bubbles
+            }
             
         try:
             self.reply_flex(event, configuration, "聯賽數據助手-幫助選單", carousel_dict)
         except Exception as e:
             logging.error(f"[MiscHandler] 發送 Flex 幫助選單失敗: {e}，改用純文字 Fallback。")
+            help_items = [
+                ("● #戰績 ：查詢當日聯賽綜合戰績（支援 #戰績昨天、#戰績上週、#戰績W3、#戰績YYYYMMDD）", "#戰績"),
+                ("● #積分 ：查詢聯賽累積 W-L-T 積分排名（支援 #上週積分、#積分W3）", "#積分"),
+                ("● #對戰 [暱稱] ：查詢指定玩家當週即時對決比分", "#對戰"),
+                ("● #比分 [暱稱] ：查詢指定玩家對全聯盟所有人的模擬比分（支援 #比分 [暱稱] W3、#比分 [暱稱] 上週）", "#比分"),
+                ("● #玩家 [暱稱] ：查詢指定玩家當日與當週戰績數據", "#玩家"),
+                ("● #球員 老詹 ：查詢指定球員今日即時比賽表現", "#球員 老詹"),
+                ("● #獎金 ：查詢聯賽獎金資訊", "#獎金"),
+                ("● #開季 ：查詢新賽季開季倒數（休賽季）", "#開季"),
+                ("● #選秀 ：查詢聯盟選秀倒數（休賽季）", "#選秀"),
+                ("● #我的ID ：查詢您目前的 LINE User ID", "#我的ID"),
+            ]
+            if is_admin:
+                help_items.extend([
+                    ("● #設置 ：開啟系統設置選單（限管理員/白名單）", "#設置"),
+                    ("● #設置玩家暱稱 ：調整玩家在 Bot 中的顯示暱稱（限管理員/白名單）", "#設置玩家暱稱"),
+                ])
+            active_lines = [line for line, cmd in help_items if self._is_command_registered(cmd)]
+
             default_help = (
                 "👋 您好！歡迎使用聯賽數據助手。\n\n"
                 "【常用指令】\n"
-                "● #戰績 ：查詢當日聯賽綜合戰績\n"
-                "● #對戰 肥儒 ：查詢指定玩家當週即時 9-Cat 對決\n"
-                "● #玩家 肥儒 ：查詢指定玩家今日累積數據與排名\n"
-                "● #球員 老詹 ：查詢指定球員今日即時比賽表現\n\n"
-                "※ 提示：輸入「#幫助」可獲取完整的指令複製清單。"
+                + ("\n".join(active_lines) + "\n\n" if active_lines else "")
+                + "※ 提示：輸入「#幫助」可獲取完整的指令選單。"
             )
             # 若 data/help.txt 存在，試圖讀取
             help_txt_path = os.path.join(project_root, "data", "help.txt")
@@ -675,4 +823,3 @@ class MiscHandler(BaseHandler):
 
 
 SeasonCountdownHandler = MiscHandler
-

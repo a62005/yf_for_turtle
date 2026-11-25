@@ -33,7 +33,8 @@ def test_process_stats_fg_mapping_and_sorting():
         ]
     }
     processed = process_stats_for_visual(raw_data)
-    fg_column = next(c for c in processed if c['label'] == 'FG')
+    fg_column = next(c for c in processed if c['label'] == 'FGM/A')
+    assert not any(c['label'] == 'FG' for c in processed)
     # Should sort by FG% (Team B > Team A) but show FGM/FGA
     assert fg_column['rows'][0]['name'] == 'Team B'
     assert fg_column['rows'][0]['value'] == "25/50"
@@ -70,6 +71,7 @@ def test_process_stats_today_player():
     assert today_column['rows'][0]['value'] == 8
     assert today_column['rows'][1]['name'] == 'Team A'
     assert today_column['rows'][1]['value'] == 5
+    assert not any(c['label'] == 'Game Player' for c in processed)
 
 def test_process_stats_game_player():
     raw_data = {
@@ -81,6 +83,7 @@ def test_process_stats_game_player():
     }
     processed = process_stats_for_visual(raw_data)
     gp_column = next(c for c in processed if c['label'] == 'Game Player')
+    assert not any(c['label'] == 'Today Player' for c in processed)
     
     # Sorting logic: (played * 1000) + total, descending
     # Team A: 10 * 1000 + 40 = 10040
@@ -150,3 +153,48 @@ def test_process_stats_mlb_pitcher_marking():
     assert avg_col.get("is_pitcher") is False
     assert era_col.get("is_pitcher") is True
     assert today_col.get("is_common") is True
+
+
+def test_process_stats_dynamic_categories_dd_and_ast_to_ratio():
+    raw_data = {
+        "team_stats": [
+            {"name": "Team A", "stats": {
+                "Today Player": 4,
+                "Game Player": "-",
+                "FGM/FGA": "40/80",
+                "FG%": 0.50,
+                "PTS": 110,
+                "DD": 2,
+                "A/T": 2.45
+            }},
+            {"name": "Team B", "stats": {
+                "Today Player": 0,
+                "Game Player": "-",
+                "FGM/FGA": "35/85",
+                "FG%": 0.41,
+                "PTS": 95,
+                "DD": 0,
+                "A/T": 1.50
+            }}
+        ]
+    }
+    processed = process_stats_for_visual(raw_data)
+    labels = [c["label"] for c in processed]
+    assert labels[0] == "Today Player"
+    assert labels[1] == "Game Player"
+    assert "DD" in labels
+    assert "A/T" in labels
+    assert "FGM/A" in labels
+    assert "FG" not in labels
+    assert "FT" not in labels
+
+    dd_col = next(c for c in processed if c["label"] == "DD")
+    assert dd_col["rows"][0]["name"] == "Team A"
+    assert dd_col["rows"][0]["value"] == 2
+
+    at_col = next(c for c in processed if c["label"] == "A/T")
+    assert at_col["rows"][0]["name"] == "Team A"
+    assert at_col["rows"][0]["value"] == "2.45"
+
+    gp_col = next(c for c in processed if c["label"] == "Game Player")
+    assert gp_col["rows"][0]["value"] == "-"

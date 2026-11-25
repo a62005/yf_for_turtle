@@ -57,9 +57,9 @@ def test_router_handles_mentioned_group_chat(mock_analyze, mock_get_bot_id):
     dispatcher = MagicMock()
     router = IntentRouter(dispatcher)
     
-    # 群組中 @提及 機器人本身
+    # 群組中 @提及 機器人本身，但為非查詢指令（閒聊已關閉，應靜默不回覆）
     event = create_mock_event("哈囉", chat_type="group", mentionees=[{"type": "user", "user_id": "bot_user_id_123"}])
-    mock_analyze.return_value = {"is_command": False, "command_text": None, "reply_text": "你好"}
+    mock_analyze.return_value = {"is_command": False, "command_text": None, "reply_text": None}
     
     config = Configuration()
     config.access_token = "dummy_access_token"
@@ -67,7 +67,7 @@ def test_router_handles_mentioned_group_chat(mock_analyze, mock_get_bot_id):
     with patch('linebot.v3.messaging.MessagingApi.reply_message') as mock_reply:
         router.route(event, config)
         mock_analyze.assert_called_once()
-        mock_reply.assert_called_once()
+        mock_reply.assert_not_called()
 
 @patch('src.handlers.intent_router.IntentRouter._get_bot_user_id', return_value='bot_user_id_123')
 @patch('src.llm.llm_agent.LLMAgent.analyze_intent')
@@ -134,7 +134,7 @@ def test_router_private_chat_llm_error_still_replies(mock_analyze):
     dispatcher = MagicMock()
     router = IntentRouter(dispatcher)
     
-    # 單聊，且 LLM 未啟用/出錯
+    # 單聊，且非標準指令或 LLM 異常（閒聊功能已關閉，靜默不回覆）
     event = create_mock_event("哈囉", chat_type="user")
     mock_analyze.return_value = {"is_command": False, "command_text": None, "reply_text": "未配置金鑰", "error": True}
     
@@ -143,7 +143,7 @@ def test_router_private_chat_llm_error_still_replies(mock_analyze):
     with patch('linebot.v3.messaging.MessagingApi.reply_message') as mock_reply:
         router.route(event, config)
         mock_analyze.assert_called_once()
-        mock_reply.assert_called_once()  # 單聊依然要回覆錯誤訊息給使用者
+        mock_reply.assert_not_called()
 
 @patch('src.handlers.intent_router.IntentRouter._get_bot_user_id', return_value='bot_user_id_123')
 def test_should_process_logic(mock_get_bot_id):
@@ -277,7 +277,13 @@ def test_intent_router_intercept_draft_session_success():
     
     mock_settings = {"DRAFT_DATE": "2025-01-01"}
     
-    with patch("src.config.load_config", return_value={"LEAGUE_ID": "123"}),          patch("src.handlers.intent_router.load_config", return_value={"LEAGUE_ID": "123"}),          patch("src.utils.session_manager.os.path.exists", return_value=True),          patch("src.utils.session_manager.os.makedirs") as mock_makedirs,          patch("src.utils.session_manager.open", mock_open(read_data=json.dumps(mock_settings))) as m_file,          patch.object(router.llm_agent, "parse_draft_date", return_value={"success": True, "date": "2026-10-15 20:00"}),          patch("src.utils.session_manager.reply_text") as mock_reply:
+    with patch("src.config.load_config", return_value={"LEAGUE_ID": "123"}), \
+         patch("src.handlers.intent_router.load_config", return_value={"LEAGUE_ID": "123"}), \
+         patch("src.utils.session_manager.os.path.exists", return_value=True), \
+         patch("src.utils.session_manager.os.makedirs") as mock_makedirs, \
+         patch("src.utils.session_manager.open", mock_open(read_data=json.dumps(mock_settings))) as m_file, \
+         patch("src.llm.llm_agent.LLMAgent.parse_draft_date", return_value={"success": True, "date": "2026-10-15 20:00"}), \
+         patch("src.utils.session_manager.reply_text") as mock_reply:
          
         router.route(event, config)
         
@@ -307,7 +313,10 @@ def test_intent_router_intercept_draft_session_failure():
     
     register_session(DraftTimeSession("user_test_draft_fail", duration_sec=60))
     
-    with patch("src.config.load_config", return_value={"LEAGUE_ID": "123"}),          patch("src.handlers.intent_router.load_config", return_value={"LEAGUE_ID": "123"}),          patch.object(router.llm_agent, "parse_draft_date", return_value={"success": False, "date": None}),          patch("src.utils.session_manager.reply_text") as mock_reply:
+    with patch("src.config.load_config", return_value={"LEAGUE_ID": "123"}), \
+         patch("src.handlers.intent_router.load_config", return_value={"LEAGUE_ID": "123"}), \
+         patch("src.llm.llm_agent.LLMAgent.parse_draft_date", return_value={"success": False, "date": None}), \
+         patch("src.utils.session_manager.reply_text") as mock_reply:
          
         router.route(event, config)
         
@@ -526,7 +535,13 @@ def test_intent_router_intercept_season_session_success():
     
     mock_settings = {"SEASON_START_DATE": "2025-01-01"}
     
-    with patch("src.config.load_config", return_value={"LEAGUE_ID": "123"}),          patch("src.handlers.intent_router.load_config", return_value={"LEAGUE_ID": "123"}),          patch("src.utils.session_manager.os.path.exists", return_value=True),          patch("src.utils.session_manager.os.makedirs") as mock_makedirs,          patch("src.utils.session_manager.open", mock_open(read_data=json.dumps(mock_settings))) as m_file,          patch.object(router.llm_agent, "parse_draft_date", return_value={"success": True, "date": "2026-10-22 08:00"}),          patch("src.utils.session_manager.reply_text") as mock_reply:
+    with patch("src.config.load_config", return_value={"LEAGUE_ID": "123"}), \
+         patch("src.handlers.intent_router.load_config", return_value={"LEAGUE_ID": "123"}), \
+         patch("src.utils.session_manager.os.path.exists", return_value=True), \
+         patch("src.utils.session_manager.os.makedirs") as mock_makedirs, \
+         patch("src.utils.session_manager.open", mock_open(read_data=json.dumps(mock_settings))) as m_file, \
+         patch("src.llm.llm_agent.LLMAgent.parse_draft_date", return_value={"success": True, "date": "2026-10-22 08:00"}), \
+         patch("src.utils.session_manager.reply_text") as mock_reply:
          
         router.route(event, config)
         
@@ -555,7 +570,10 @@ def test_intent_router_intercept_season_session_failure():
     
     register_session(SeasonStartTimeSession("user_test_season_fail", duration_sec=60))
     
-    with patch("src.config.load_config", return_value={"LEAGUE_ID": "123"}),          patch("src.handlers.intent_router.load_config", return_value={"LEAGUE_ID": "123"}),          patch.object(router.llm_agent, "parse_draft_date", return_value={"success": False, "date": None}),          patch("src.utils.session_manager.reply_text") as mock_reply:
+    with patch("src.config.load_config", return_value={"LEAGUE_ID": "123"}), \
+         patch("src.handlers.intent_router.load_config", return_value={"LEAGUE_ID": "123"}), \
+         patch("src.llm.llm_agent.LLMAgent.parse_draft_date", return_value={"success": False, "date": None}), \
+         patch("src.utils.session_manager.reply_text") as mock_reply:
          
         router.route(event, config)
         
@@ -793,3 +811,109 @@ def test_intent_router_remove_whitelist_flow():
             mock_reply.assert_called_once_with(
                 event, config, "✅ 成功將成員 大雄 移出白名單。"
             )
+
+
+@patch('src.handlers.intent_router.IntentRouter._get_bot_user_id', return_value='bot_user_id_123')
+@patch('src.llm.llm_agent.LLMAgent.analyze_intent')
+def test_router_strips_custom_bot_mention_before_llm_analysis(mock_analyze, mock_get_bot_id):
+    dispatcher = MagicMock()
+    router = IntentRouter(dispatcher)
+    mock_analyze.return_value = {"is_command": True, "command_text": "#球員 Toumani Camara", "reply_text": None}
+    config = MagicMock()
+
+    # 1. LINE official mentionees with index & length for "@StinkyTurtle"
+    event_with_span = create_mock_event(
+        "@StinkyTurtle 照相機數據來一下",
+        chat_type="group",
+        mentionees=[{"type": "user", "user_id": "bot_user_id_123"}],
+    )
+    event_with_span.message.mention.mentionees[0].index = 0
+    event_with_span.message.mention.mentionees[0].length = len("@StinkyTurtle")
+
+    router.route(event_with_span, config)
+    mock_analyze.assert_called_once_with("照相機數據來一下", dispatcher=dispatcher)
+
+    # 2. Mentionee without integer index/length (e.g. mocked object) still strips leading @StinkyTurtle
+    mock_analyze.reset_mock()
+    event_without_span = create_mock_event(
+        "@StinkyTurtle 自以為是GOAL那位老人的數據",
+        chat_type="group",
+        mentionees=[{"type": "user", "user_id": "bot_user_id_123"}],
+    )
+    router.route(event_without_span, config)
+    mock_analyze.assert_called_once_with("自以為是GOAL那位老人的數據", dispatcher=dispatcher)
+
+
+def test_whitelist_handler_and_intent_router_cleanup():
+    from src.handlers.whitelist_handler import WhitelistHandler
+    from src.handlers.dispatcher import CommandDispatcher
+    from src.handlers.intent_router import IntentRouter
+    from src.utils.session_manager import get_active_session, clear_active_session, AddWhitelistSession
+    from linebot.v3.messaging import Configuration
+
+    # 1. Verify dead code methods are removed from IntentRouter
+    assert not hasattr(IntentRouter, "_update_team_nickname")
+    assert not hasattr(IntentRouter, "_update_league_settings")
+
+    # 2. Verify WhitelistHandler standalone contract
+    handler = WhitelistHandler()
+    assert handler.exclude_from_llm is True
+    assert handler.can_handle("#新增白名單成員") is True
+    assert handler.can_handle("#移除白名單成員") is True
+    assert handler.can_handle("#確切移除白名單 U123456") is True
+    assert handler.can_handle("#確切移除白名單 ") is False
+    assert handler.can_handle("#戰績") is False
+
+    config = Configuration()
+    config.access_token = "dummy"
+
+    # 2a. Non-manager is silently ignored
+    event = create_mock_event("#新增白名單成員", chat_type="user")
+    event.source.user_id = "U_non_manager"
+    clear_active_session("U_non_manager")
+    with patch("src.utils.security.security_manager.is_super_admin", return_value=False), \
+         patch("src.utils.security.security_manager.is_league_manager", return_value=False), \
+         patch.object(handler, "reply_text") as mock_reply:
+        handler.execute(event, config)
+        assert get_active_session("U_non_manager") is None
+        mock_reply.assert_not_called()
+
+    # 2b. League manager can start AddWhitelistSession, render remove menu, and remove member via get_league_whitelist
+    event.source.user_id = "U_league_mgr"
+    clear_active_session("U_league_mgr")
+    with patch("src.utils.security.security_manager.is_super_admin", return_value=False), \
+         patch("src.utils.security.security_manager.is_league_manager", return_value=True), \
+         patch("src.config.load_config", return_value={"LEAGUE_ID": "123"}):
+        try:
+            event.message.text = "#新增白名單成員"
+            with patch.object(handler, "reply_text") as mock_reply:
+                handler.execute(event, config)
+                sess = get_active_session("U_league_mgr")
+                assert isinstance(sess, AddWhitelistSession)
+                mock_reply.assert_called_once()
+        finally:
+            clear_active_session("U_league_mgr")
+
+        target_id = "U" + "c" * 32
+        event.message.text = "#移除白名單成員"
+        with patch("src.utils.security.security_manager.get_league_whitelist", return_value={target_id: "胖虎"}) as mock_get_wl, \
+             patch.object(handler, "reply_flex") as mock_flex:
+            handler.execute(event, config)
+            mock_get_wl.assert_called_once_with("123")
+            mock_flex.assert_called_once()
+            assert mock_flex.call_args[0][2] == "移除白名單成員選單"
+
+        event.message.text = f"#確切移除白名單 {target_id}"
+        with patch("src.utils.security.security_manager.get_league_whitelist", return_value={target_id: "胖虎"}) as mock_get_wl, \
+             patch("src.utils.security.security_manager.remove_from_league_whitelist", return_value=True) as mock_rm, \
+             patch.object(handler, "reply_text") as mock_reply:
+            handler.execute(event, config)
+            mock_get_wl.assert_called_once_with("123")
+            mock_rm.assert_called_once_with("123", target_id)
+            mock_reply.assert_called_once_with(event, config, "✅ 成功將成員 胖虎 移出白名單。")
+
+    # 3. Verify dispatcher with registered WhitelistHandler routes through CommandDispatcher
+    dispatcher = CommandDispatcher()
+    dispatcher.register(handler)
+    assert "#新增白名單成員" not in dispatcher.get_all_instruction_descs()
+

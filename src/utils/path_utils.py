@@ -60,6 +60,9 @@ def get_league_daily_dir(league_id: str = None) -> str:
 def get_league_weekly_dir(league_id: str = None) -> str:
     return os.path.join(get_league_dir(league_id), "weekly")
 
+def get_league_standings_dir(league_id: str = None) -> str:
+    return os.path.join(get_league_dir(league_id), "standings")
+
 def migrate_old_league_directories():
     import shutil
     league_base = os.path.join(DATA_DIR, "league")

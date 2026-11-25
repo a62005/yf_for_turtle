@@ -1,9 +1,8 @@
 import re
 import os
 import sys
-import psutil
+import json
 import logging
-import subprocess
 from datetime import datetime, timedelta
 import pytz
 from linebot.v3.webhooks import MessageEvent
@@ -12,244 +11,587 @@ from .base_handler import BaseHandler
 
 # Required project imports
 from src.config import load_config
-from src.utils.cache_utils import load_league_metadata, is_empty_data, save_league_metadata
-from src.utils.time_utils import get_pacific_date, get_fantasy_week, get_target_date
-from src.fetcher import YahooFantasyFetcher
+from src.repositories.local_league_data_repository import LocalLeagueDataRepository
+from src.services.command_temporal_parser import CommandTemporalParser, TemporalSpec
+from src.utils.cache_utils import load_league_metadata
+from src.utils.time_utils import (
+    get_stats_rule_date,
+    tw_date_to_yahoo_date,
+    get_fantasy_week,
+    resolve_latest_active_tw_date,
+)
+from src.utils.path_utils import (
+    get_league_dir,
+    get_league_image_dir,
+    get_league_daily_dir,
+    get_league_weekly_dir,
+    parse_league_id,
+)
+from src.scheduler import (
+    get_daily_schedule_state,
+    ensure_daily_game_schedule,
+    postpone_daily_schedule,
+    mark_daily_schedule_completed,
+    are_games_still_in_progress,
+)
+
+
+def _get_now_tw() -> datetime:
+    return datetime.now(pytz.timezone("Asia/Taipei"))
+
+
+def _yahoo_date_to_tw_date(yahoo_date_str: str) -> str:
+    dt = datetime.strptime(yahoo_date_str, "%Y-%m-%d")
+    return (dt + timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def _split_mlb_stats(processed_list):
+    hitter_list = [c for c in processed_list if c.get("is_common") or not c.get("is_pitcher")]
+    pitcher_list = [c for c in processed_list if c.get("is_common") or c.get("is_pitcher")]
+    return hitter_list, pitcher_list
+
 
 class StatsHandler(BaseHandler):
-    def __init__(self):
-        self.combined_pattern = re.compile(r"^#戰績$")
-        self.yesterday_pattern = re.compile(r"^#戰績昨天$")
-        self.last_week_pattern = re.compile(r"^#戰績上週$")
-        self.specific_week_pattern = re.compile(r"^#戰績W(\d+)$", re.IGNORECASE)
-        self.specific_date_pattern = re.compile(r"^#戰績(\d{8})$")
+    """
+    戰績查詢處理器：
+    支援以下指令（僅限當季本地現有數據）：
+    - #戰績：查詢當天的聯賽整體戰績（依當日比賽時間動態提供前一日或當日最新戰績）
+    - #戰績昨天 / #戰績 昨天：查詢昨天的聯賽整體戰績
+    - #戰績上週 / #戰績 上週：查詢上週的聯賽整體戰績
+    - #戰績W<週數> / #戰績 W<週數>：查詢特定週數的戰績
+    - #戰績<YYYYMMDD> / #戰績 <YYYYMMDD>：查詢特定日期的戰績
+    若為歷史查詢（昨天 / 上週 / 特定週數 / 特定日期）且非當季或本地無現有數據，則靜默不回應。
+    """
+
+    def __init__(
+        self,
+        repository: LocalLeagueDataRepository | None = None,
+        temporal_parser: CommandTemporalParser | None = None,
+    ):
+        super().__init__()
+        self.repository = repository or LocalLeagueDataRepository()
+        self.temporal_parser = temporal_parser or CommandTemporalParser()
 
     @property
     def instruction_desc(self) -> str:
         return """
-- #戰績：查詢當天的聯賽整體戰績。
-- #戰績昨天：查詢昨天的聯賽整體戰績。
-- #戰績上週：查詢上週的聯賽整體戰績。
-- #戰績W<週數>：查詢特定週數的戰績（例如：#戰績W5）。
-- #戰績<年月日>：查詢特定日期的戰績（例如：#戰績20251120）。
+- #戰績：查詢當天的聯賽整體戰績（依當日比賽時間動態提供前一日或當日最新戰績）。
+- #戰績昨天 / #昨天戰績：查詢昨天（或前N天）的聯賽整體戰績。
+- #戰績上週 / #上週戰績：查詢上週（或前N週）的聯賽整體戰績。
+- #戰績W<週數> / #第二週戰績：查詢當季特定週數的戰績（例如：#戰績W5、#戰績 week2 或 #第二週戰績）。
+- #戰績<年月日>：查詢當季特定日期的戰績（例如：#戰績20261120、#20261120戰績 或 #11/20戰績）。
         """
 
+    def parse_temporal_query(self, user_text: str) -> TemporalSpec | None:
+        parsed = self.temporal_parser.parse(user_text, expected_command="戰績")
+        if not parsed.is_valid:
+            return None
+        return parsed.temporal
+
     def parse_command(self, user_text: str) -> tuple[str | None, str | int | None]:
-        if self.combined_pattern.match(user_text):
-            return "combined", None
-        elif self.yesterday_pattern.match(user_text):
-            return "yesterday", None
-        elif self.last_week_pattern.match(user_text):
-            return "last_week", None
-
-        m_week = self.specific_week_pattern.match(user_text)
-        if m_week:
-            return "specific_week", int(m_week.group(1))
-
-        m_date = self.specific_date_pattern.match(user_text)
-        if m_date:
-            raw_date = m_date.group(1)
-            return "specific_date", f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
-
-        return None, None
+        temporal = self.parse_temporal_query(user_text)
+        if temporal is None:
+            return None, None
+        return temporal.to_stats_command_tuple()
 
     def can_handle(self, user_text: str) -> bool:
-        cmd_type, _ = self.parse_command(user_text)
-        return cmd_type is not None
+        return self.parse_temporal_query(user_text) is not None
 
-    def _get_week_end_date(self, week: int) -> str | None:
-        config = load_config()
-        league_id = config.get("LEAGUE_ID")
-        meta = load_league_metadata(league_id)
-        week_str = str(week)
-        if "week_dates" in meta and week_str in meta["week_dates"]:
-            return meta["week_dates"][week_str]
-        
-        fetcher = YahooFantasyFetcher(
+    def _resolve_target_date_and_notice(
+        self,
+        now_tw: datetime,
+        sport: str,
+        league_id: str = None,
+    ) -> tuple[str, str | None, bool, dict]:
+        """
+        根據當前台北時間與當日賽程狀態，決定：
+        (target_date, notice_prefix, is_today_query, schedule_state)
+        若目標日期或回退的前一日當天無比賽，自動往前回推至最後一天有比賽的日期。
+        """
+        today_str = now_tw.strftime("%Y-%m-%d")
+        yesterday_str = (now_tw.date() - timedelta(days=1)).strftime("%Y-%m-%d")
+        current_hm = now_tw.strftime("%H:%M")
+
+        def _fallback_prev_active() -> str:
+            return resolve_latest_active_tw_date(
+                sport,
+                yesterday_str,
+                league_id=league_id,
+                prefer_existing_local=True,
+            )
+
+        state = ensure_daily_game_schedule(today_str, sport=sport)
+        has_games = state.get("has_games", True)
+        if has_games is False:
+            return _fallback_prev_active(), None, False, state
+
+        first_hm = state.get("first_game_time")
+        last_hm = state.get("last_game_time")
+        base_update_hm = state.get("base_update_time") or "13:55"
+        next_update_hm = state.get("next_update_time") or base_update_hm
+        query_open_hm = state.get("query_open_time") or "14:00"
+
+        # 若處於延後狀態且已抵達或超過下次排程檢查時間，動態刷新比賽是否仍在進行
+        if state.get("games_in_progress") and current_hm >= next_update_hm:
+            if are_games_still_in_progress(today_str, sport=sport):
+                state = postpone_daily_schedule(
+                    today_str,
+                    current_hm=current_hm,
+                    base_update_time=base_update_hm
+                )
+            else:
+                state = mark_daily_schedule_completed(
+                    today_str,
+                    update_time=next_update_hm
+                )
+            query_open_hm = state.get("query_open_time") or query_open_hm
+
+        # 情況 A：成功取得當日首場與末場比賽時間
+        if first_hm and last_hm:
+            if current_hm < first_hm:
+                # 跨日後 ～ 第一場比賽開始前：直接回傳前一天（或最後一天比賽日）戰績，不帶提示
+                return _fallback_prev_active(), None, False, state
+
+            if current_hm < last_hm:
+                # 第一場比賽開始 ～ 最後一場比賽開始之間：告知今日比賽尚未完全結束，並回傳前一天戰績
+                return _fallback_prev_active(), "今日比賽尚未完全結束", False, state
+
+            # 已達或超過最後一場比賽開始時間 (current_hm >= last_hm)
+            if state.get("games_in_progress") or current_hm < query_open_hm:
+                notice = f"因稍早或當前仍有比賽正在進行，請於{query_open_hm}後再次查詢"
+                return _fallback_prev_active(), notice, False, state
+
+            # 已達開放查詢時間 (最後一場 + 2HRS 或順延後開放時間)
+            return today_str, None, True, state
+
+        # 情況 B：ESPN API 失敗降級 (無 first_hm / last_hm，沿用 query_open_hm 預設 14:00 切日)
+        rule_date = get_stats_rule_date(now_tw)
+        if rule_date != today_str:
+            return resolve_latest_active_tw_date(
+                sport,
+                rule_date,
+                league_id=league_id,
+                prefer_existing_local=True,
+            ), None, False, state
+
+        if state.get("games_in_progress") or current_hm < query_open_hm:
+            notice = f"因稍早或當前仍有比賽正在進行，請於{query_open_hm}後再次查詢"
+            return _fallback_prev_active(), notice, False, state
+
+        return rule_date, None, True, state
+
+    def _get_current_season_bounds(
+        self,
+        league_id: str,
+        config: dict,
+        meta: dict,
+        now_tw: datetime
+    ) -> tuple[str | None, str | None, int | None, bool]:
+        return self.repository.get_current_season_bounds(
             league_id=league_id,
-            client_id=config.get("YAHOO_CLIENT_ID"),
-            client_secret=config.get("YAHOO_CLIENT_SECRET")
+            config=config,
+            meta=meta,
+            now_tw=now_tw,
         )
-        end_date = fetcher.fetch_week_end_date(league_id, week)
-        
-        if end_date:
-            if "week_dates" not in meta:
-                meta["week_dates"] = {}
-            meta["week_dates"][week_str] = end_date
-            save_league_metadata(meta, league_id)
-        return end_date
 
-    def execute(self, event: MessageEvent, configuration: Configuration) -> None:
-        user_text = event.message.text.strip()
-        cmd_type, cmd_val = self.parse_command(user_text)
-        
-        if not cmd_type:
-            return
-            
-        config = load_config()
-        meta = load_league_metadata(config.get("LEAGUE_ID"))
-        today_pacific = get_pacific_date()
-        today_dt = pytz.timezone("US/Pacific").localize(datetime.strptime(today_pacific, "%Y-%m-%d"))
-        
-        is_offseason = meta.get('end_date') and today_pacific > meta['end_date']
-        
-        # Calculate target_date and target_week based on cmd_type
-        target_date = None
-        target_week = None
-        
-        start_date = meta.get('start_date') or config.get("DEFAULT_SEASON_START", "2025-10-21")
-        date_to_week = meta.get("date_to_week", {})
-        
-        if cmd_type == "specific_date":
-            target_date = cmd_val
-            target_dt = pytz.timezone("US/Pacific").localize(datetime.strptime(target_date, "%Y-%m-%d"))
-            target_week = date_to_week.get(target_date) or get_fantasy_week(start_date, target_dt)
-        elif cmd_type == "specific_week":
-            target_week = cmd_val
-        elif cmd_type == "yesterday":
-            base_date = get_target_date(is_offseason=is_offseason, end_date=meta.get('end_date'))
-            base_dt = pytz.timezone("US/Pacific").localize(datetime.strptime(base_date, "%Y-%m-%d"))
-            target_dt = base_dt - timedelta(days=1)
-            target_date = target_dt.strftime("%Y-%m-%d")
-            target_week = date_to_week.get(target_date) or get_fantasy_week(start_date, target_dt)
-        elif cmd_type == "last_week":
-            current_week = date_to_week.get(today_pacific) or get_fantasy_week(start_date, today_dt)
-            target_week = max(1, current_week - 1)
-        elif cmd_type == "combined":
-            # Default #戰績 logic
-            target_date = get_target_date(is_offseason=is_offseason, end_date=meta.get('end_date'))
-            target_dt = pytz.timezone("US/Pacific").localize(datetime.strptime(target_date, "%Y-%m-%d"))
-            target_week = date_to_week.get(target_date) or get_fantasy_week(start_date, target_dt)
-            if meta.get('end_week') and target_week > meta['end_week']:
-                target_week = meta['end_week']
-                
-        # Validate week limits (fix for out-of-bounds bug)
-        if target_week is not None and meta.get('end_week'):
-            if target_week > meta['end_week'] or target_week < 1:
-                with ApiClient(configuration) as api_client:
-                    MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text="查無當週戰績")]))
-                return
-                
-        # Lazy load date for week queries if date isn't set yet
-        if not target_date and target_week:
-            fetched_date = self._get_week_end_date(target_week)
-            if not fetched_date:
-                with ApiClient(configuration) as api_client:
-                    MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text="查無當週戰績")]))
-                return
-            target_date = fetched_date
+    def _is_tw_date_in_current_season(
+        self,
+        tw_date_str: str,
+        now_tw: datetime,
+        season_start_yahoo: str | None,
+        season_end_yahoo: str | None
+    ) -> bool:
+        return self.repository.is_tw_date_in_current_season(
+            tw_date_str=tw_date_str,
+            now_tw=now_tw,
+            season_start_yahoo=season_start_yahoo,
+            season_end_yahoo=season_end_yahoo,
+        )
 
-        # Future date guard
-        if cmd_type != "specific_week" and cmd_type != "last_week" and target_date > today_pacific:
-            with ApiClient(configuration) as api_client:
-                MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text="我不是未來人，無法提供未來數據")]))
-            return
+    def _resolve_week_for_yahoo_date(
+        self,
+        yahoo_date_str: str,
+        payload: dict | None,
+        season_start_yahoo: str | None,
+        end_week: int | None,
+        meta: dict,
+        is_stale_meta: bool
+    ) -> int | None:
+        return self.repository.resolve_week_for_yahoo_date(
+            yahoo_date_str=yahoo_date_str,
+            payload=payload,
+            season_start_yahoo=season_start_yahoo,
+            end_week=end_week,
+            meta=meta,
+            is_stale_meta=is_stale_meta,
+        )
 
-        # Past date guard
-        if meta.get('start_date') and target_date < meta['start_date']:
-            with ApiClient(configuration) as api_client:
-                MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text="查無當天數據")]))
-            return
+    def _collect_current_season_entries(
+        self,
+        league_id: str,
+        sport: str,
+        now_tw: datetime,
+        season_start_yahoo: str | None,
+        season_end_yahoo: str | None,
+        end_week: int | None,
+        meta: dict,
+        is_stale_meta: bool
+    ) -> list[dict]:
+        return self.repository.collect_current_season_entries(
+            league_id=league_id,
+            sport=sport,
+            now_tw=now_tw,
+            season_start_yahoo=season_start_yahoo,
+            season_end_yahoo=season_end_yahoo,
+            end_week=end_week,
+            meta=meta,
+            is_stale_meta=is_stale_meta,
+        )
 
-        # Unified image cache key
-        img_filename = f"{target_date}_combined.png"
-        cache_key = f"{target_date}_combined"
+    def _load_local_stats_pair(
+        self,
+        league_id: str,
+        target_tw_date: str,
+        season_start_yahoo: str | None = None,
+        end_week: int | None = None,
+        meta: dict | None = None,
+        is_stale_meta: bool = False,
+    ) -> tuple[dict | None, dict | None]:
+        """從本地端 daily/ 與 weekly/ 讀取指定台灣日期對應的 JSON 數據（絕不呼叫網路爬蟲）。"""
+        return self.repository.load_local_stats_pair(
+            league_id=league_id,
+            tw_date_str=target_tw_date,
+            season_start_yahoo=season_start_yahoo,
+            end_week=end_week,
+            meta=meta,
+            is_stale_meta=is_stale_meta,
+        )
 
-        # The rest is the same standard cache checking/execution
-        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        from src.utils.path_utils import get_league_dir, get_league_image_dir, parse_league_id
-        img_path = os.path.join(get_league_image_dir(), img_filename)
-        
-        sport, raw_id = parse_league_id(config.get("LEAGUE_ID"))
+    def _check_and_generate_images(
+        self,
+        league_id: str,
+        sport: str,
+        image_dir: str,
+        target_date: str,
+        allow_remote_fetch: bool = False
+    ) -> tuple[bool, list[str]]:
+        """
+        檢查指定 target_date 的戰績圖片是否存在；
+        若不存在，優先嘗試從本地現有 daily/weekly JSON 渲染生成圖檔；
+        僅當 allow_remote_fetch=True 且本地也無 JSON 時，才啟動 WebAgentFetcher 現場抓取。
+        """
         is_mlb = (sport == "mlb")
-        cache_hit = False
-        img_urls_to_send = []
-        
         if is_mlb:
             hitter_name = f"{target_date}_combined_hitter.png"
             pitcher_name = f"{target_date}_combined_pitcher.png"
-            h_path = os.path.join(get_league_image_dir(), hitter_name)
-            p_path = os.path.join(get_league_image_dir(), pitcher_name)
-            if os.path.exists(h_path) and os.path.exists(p_path):
-                cache_hit = True
-                SERVER_URL = os.getenv('SERVER_URL', 'http://localhost:5000')
-                https_url = SERVER_URL.replace("http://", "https://")
-                if not https_url.startswith("https://"):
-                    https_url = f"https://{https_url.lstrip('https://')}"
-                img_urls_to_send = [
-                    f"{https_url}/images/mlb/{raw_id}/{hitter_name}",
-                    f"{https_url}/images/mlb/{raw_id}/{pitcher_name}"
-                ]
+            h_path = os.path.join(image_dir, hitter_name)
+            p_path = os.path.join(image_dir, pitcher_name)
+            filenames = [hitter_name, pitcher_name]
+            image_exists = os.path.exists(h_path) and os.path.exists(p_path)
         else:
-            if os.path.exists(img_path):
-                cache_hit = True
-                SERVER_URL = os.getenv('SERVER_URL', 'http://localhost:5000')
-                https_url = SERVER_URL.replace("http://", "https://")
-                if not https_url.startswith("https://"):
-                    https_url = f"https://{https_url.lstrip('https://')}"
-                img_url = f"{https_url}/images/{sport}/{raw_id}/{img_filename}"
-                img_urls_to_send = [img_url]
-                
-        if cache_hit:
-            logging.info(f"[CACHE] 命中圖片快取")
-            messages_to_send = [ImageMessage(original_content_url=url, preview_image_url=url) for url in img_urls_to_send]
-            with ApiClient(configuration) as api_client:
-                MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=event.reply_token, messages=messages_to_send))
-            return
+            img_filename = f"{target_date}_combined.png"
+            img_path = os.path.join(image_dir, img_filename)
+            filenames = [img_filename]
+            image_exists = os.path.exists(img_path)
 
-        if is_empty_data(cache_key):
-            logging.info(f"[CACHE] 命中負向快取 (無數據): {cache_key}")
-            with ApiClient(configuration) as api_client:
-                MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text="查無當天數據")]))
-            return
+        if image_exists:
+            return True, filenames
 
-        is_today_query = (cmd_type == "combined")
-        current_week = date_to_week.get(today_pacific) or get_fantasy_week(start_date, today_dt)
-        is_current_week_query = (cmd_type == "specific_week" and target_week == current_week)
+        # 1. 優先嘗試使用本地現有的 daily + weekly JSON 渲染圖片
+        daily_stats, weekly_stats = self._load_local_stats_pair(league_id, target_date)
+        if daily_stats and weekly_stats:
+            logging.info(f"[STATS] 本地已有 {target_date} 的 JSON 數據，直接從本地數據渲染戰績圖片...")
+            try:
+                from src.visualizer.processor import process_stats_for_visual
+                from src.visualizer.renderer import render_stats_html
+                from src.visualizer.capturer import capture_html_to_png
 
-        if is_today_query or is_current_week_query:
-            from src.utils.time_utils import is_game_day
-            from src.utils.path_utils import parse_league_id
-            sport, _ = parse_league_id(config.get("LEAGUE_ID"))
-            allowed, err_msg = is_game_day(sport=sport, is_offseason=is_offseason, target_date=target_date)
-            if not allowed:
-                with ApiClient(configuration) as api_client:
-                    MessagingApi(api_client).reply_message(
-                        ReplyMessageRequest(
-                            reply_token=event.reply_token, 
-                            messages=[TextMessage(text=err_msg)]
-                        )
-                    )
-                return
-            
-        lock_file = os.path.join(get_league_dir(), f"{cache_key}_fetch.lock")
-        os.makedirs(os.path.dirname(lock_file), exist_ok=True)
+                daily_processed = process_stats_for_visual(daily_stats, league_id=league_id)
+                weekly_processed = process_stats_for_visual(weekly_stats, league_id=league_id)
+                os.makedirs(image_dir, exist_ok=True)
+                if is_mlb:
+                    daily_hitter, daily_pitcher = _split_mlb_stats(daily_processed)
+                    weekly_hitter, weekly_pitcher = _split_mlb_stats(weekly_processed)
+                    capture_html_to_png(render_stats_html(daily_hitter, weekly_hitter), h_path)
+                    capture_html_to_png(render_stats_html(daily_pitcher, weekly_pitcher), p_path)
+                    image_exists = os.path.exists(h_path) and os.path.exists(p_path)
+                else:
+                    combined_html = render_stats_html(daily_processed, weekly_processed)
+                    capture_html_to_png(combined_html, img_path)
+                    image_exists = os.path.exists(img_path)
+                if image_exists:
+                    return True, filenames
+            except Exception as re_err:
+                logging.error(f"[STATS] 從本地 JSON 渲染 {target_date} 戰績圖片失敗: {re_err}")
+
+        if not allow_remote_fetch:
+            return False, filenames
+
+        # 2. 僅當 allow_remote_fetch=True 時，才啟動 WebAgentFetcher 現場生成
+        logging.info(f"[STATS] 本地尚未有 {target_date} 圖片，正在啟動 WebAgentFetcher 現場生成...")
         try:
-            fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-        except FileExistsError:
-            logging.warning(f"[LOCK] 任務正在執行中，跳過重複請求: {cache_key}")
-            with ApiClient(configuration) as api_client:
-                MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text="數據更新中")]))
+            from src.web_agent_fetcher import WebAgentFetcher
+            from src.visualizer.processor import process_stats_for_visual
+            from src.visualizer.renderer import render_stats_html
+            from src.visualizer.capturer import capture_html_to_png
+            from src.utils.path_utils import get_league_team_mapping_path
+
+            mapping_file = get_league_team_mapping_path(league_id)
+            team_mapping = {}
+            if os.path.exists(mapping_file):
+                try:
+                    with open(mapping_file, "r", encoding="utf-8") as f:
+                        team_mapping = json.load(f)
+                except Exception:
+                    pass
+
+            fetcher = WebAgentFetcher(team_mapping=team_mapping, league_id=league_id)
+            yahoo_date = tw_date_to_yahoo_date(target_date)
+            daily_stats, weekly_stats = fetcher.fetch_daily_and_weekly_stats(league_id, yahoo_date)
+            daily_processed = process_stats_for_visual(daily_stats, league_id=league_id)
+            weekly_processed = process_stats_for_visual(weekly_stats, league_id=league_id)
+
+            os.makedirs(image_dir, exist_ok=True)
+            if is_mlb:
+                daily_hitter, daily_pitcher = _split_mlb_stats(daily_processed)
+                weekly_hitter, weekly_pitcher = _split_mlb_stats(weekly_processed)
+                capture_html_to_png(render_stats_html(daily_hitter, weekly_hitter), h_path)
+                capture_html_to_png(render_stats_html(daily_pitcher, weekly_pitcher), p_path)
+                image_exists = os.path.exists(h_path) and os.path.exists(p_path)
+            else:
+                combined_html = render_stats_html(daily_processed, weekly_processed)
+                capture_html_to_png(combined_html, img_path)
+                image_exists = os.path.exists(img_path)
+        except Exception as fe:
+            from src.web_agent_fetcher import GamesInProgressError, NoGamesScheduledError
+            if isinstance(fe, (GamesInProgressError, NoGamesScheduledError)):
+                raise
+            logging.error(f"[STATS] 現場生成戰績圖片失敗: {fe}")
+
+        return image_exists, filenames
+
+    def _reply_stats_images(
+        self,
+        event: MessageEvent,
+        configuration: Configuration,
+        sport: str,
+        raw_id: str,
+        target_date: str,
+        filenames: list[str],
+        notice_prefix: str | None = None
+    ) -> None:
+        from src.utils.bot_utils import get_public_server_url
+        server_url = get_public_server_url()
+        https_url = server_url.replace("http://", "https://")
+        if not https_url.startswith("https://"):
+            https_url = f"https://{https_url.lstrip('https://')}"
+
+        if sport == "mlb":
+            img_urls = [f"{https_url}/images/mlb/{raw_id}/{fname}" for fname in filenames]
+        else:
+            img_urls = [f"{https_url}/images/{sport}/{raw_id}/{filenames[0]}"]
+
+        if notice_prefix:
+            header_text = f"{notice_prefix}\n戰績數據日期：{target_date}"
+        else:
+            header_text = f"戰績數據日期：{target_date}"
+
+        date_msg = TextMessage(text=header_text)
+        messages = [date_msg] + [ImageMessage(original_content_url=url, preview_image_url=url) for url in img_urls]
+        with ApiClient(configuration) as api_client:
+            MessagingApi(api_client).reply_message(
+                ReplyMessageRequest(reply_token=event.reply_token, messages=messages)
+            )
+
+    def _execute_historical_local_query(
+        self,
+        temporal: TemporalSpec,
+        event: MessageEvent,
+        configuration: Configuration,
+        league_id: str,
+        sport: str,
+        raw_id: str,
+        image_dir: str,
+        now_tw: datetime,
+        config: dict
+    ) -> None:
+        """
+        處理歷史戰績查詢（日維度：昨天/前N天/指定日期；週維度：上週/前N週/指定週次）：
+        只限當季且僅從本地現有數據取得；若非當季或找不到對應現有數據，則靜默不回應。
+        """
+        meta = load_league_metadata(league_id) or {}
+        target_date, _ = self.repository.resolve_historical_target_tw_date_and_week(
+            league_id=league_id,
+            sport=sport,
+            temporal=temporal,
+            now_tw=now_tw,
+            config=config,
+            meta=meta,
+        )
+        if not target_date:
+            logging.info(f"[STATS] 歷史查詢 ({temporal}) 超出當季範圍或本地無對應數據，靜默忽略。")
             return
 
-        with ApiClient(configuration) as api_client:
-            MessagingApi(api_client).reply_message(ReplyMessageRequest(reply_token=event.reply_token, messages=[TextMessage(text="數據更新中，請稍候再試...")]))
-        
-        env = os.environ.copy()
-        env["FETCH_LOCK_PATH"] = lock_file
-        env["TEST_DATE"] = target_date
-        env["TEST_WEEK"] = str(target_week)
-        # Force combined mode in env if needed by main.py
-        env["MODE"] = "combined" 
-        
-        to_source_id = None
-        event_source = getattr(event, "source", None)
-        if event_source:
-            to_source_id = getattr(event_source, "group_id", None) or getattr(event_source, "room_id", None) or getattr(event_source, "user_id", None)
-            
-        if to_source_id:
-            env["LINE_REPLY_TO"] = to_source_id
-        
-        logging.info(f"[TASK] 啟動背景更新任務 (main.py)，模式: combined，目標 ID: {to_source_id}")
-        subprocess.Popen([sys.executable, os.path.join(project_root, "main.py")], env=env)
+        image_exists, filenames = self._check_and_generate_images(
+            league_id=league_id,
+            sport=sport,
+            image_dir=image_dir,
+            target_date=target_date,
+            allow_remote_fetch=False,
+        )
+        if not image_exists:
+            logging.info(f"[STATS] 本地找不到 {target_date} 的戰績圖檔或 JSON 數據，靜默忽略。")
+            return
+
+        self._reply_stats_images(
+            event=event,
+            configuration=configuration,
+            sport=sport,
+            raw_id=raw_id,
+            target_date=target_date,
+            filenames=filenames,
+            notice_prefix=None,
+        )
+
+    def execute(self, event: MessageEvent, configuration: Configuration) -> None:
+        user_text = event.message.text.strip()
+        temporal = self.parse_temporal_query(user_text)
+        if temporal is None:
+            return
+
+        cmd_type, _ = temporal.to_stats_command_tuple()
+        if not cmd_type:
+            return
+
+        config = load_config()
+        league_id = config.get("LEAGUE_ID")
+        if not league_id:
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(
+                        reply_token=event.reply_token,
+                        messages=[TextMessage(text="⚠️ 尚未設定或未綁定聯盟 ID，請先使用 #設置 進行綁定。")]
+                    )
+                )
+            return
+
+        now_tw = _get_now_tw()
+        today_str = now_tw.strftime("%Y-%m-%d")
+        yesterday_str = (now_tw.date() - timedelta(days=1)).strftime("%Y-%m-%d")
+        current_hm = now_tw.strftime("%H:%M")
+        sport, raw_id = parse_league_id(league_id)
+        image_dir = get_league_image_dir(league_id)
+
+        # 若為歷史查詢指令（昨天 / 前N天 / 上週 / 前N週 / W<n> / 指定日期），走純本地當季查詢流程
+        if cmd_type != "combined":
+            self._execute_historical_local_query(
+                temporal=temporal,
+                event=event,
+                configuration=configuration,
+                league_id=league_id,
+                sport=sport,
+                raw_id=raw_id,
+                image_dir=image_dir,
+                now_tw=now_tw,
+                config=config,
+            )
+            return
+
+        target_date, notice_prefix, is_today_query, state = self._resolve_target_date_and_notice(
+            now_tw=now_tw,
+            sport=sport,
+            league_id=league_id,
+        )
+        base_update_hm = (state or {}).get("base_update_time") or "13:55"
+        fallback_prev_date = resolve_latest_active_tw_date(
+            sport,
+            yesterday_str,
+            league_id=league_id,
+            prefer_existing_local=True,
+        )
+
+        # 若已達當日開放查詢時間 (is_today_query=True)，但本地尚無當日圖檔且當日比賽仍在進行，
+        # 則順延 30 分鐘，改為提示用戶並回傳前一天（或最後一天比賽日）戰績
+        is_mlb = (sport == "mlb")
+        if is_today_query:
+            if is_mlb:
+                today_img_ready = (
+                    os.path.exists(os.path.join(image_dir, f"{today_str}_combined_hitter.png"))
+                    and os.path.exists(os.path.join(image_dir, f"{today_str}_combined_pitcher.png"))
+                )
+            else:
+                today_img_ready = os.path.exists(os.path.join(image_dir, f"{today_str}_combined.png"))
+
+            if not today_img_ready and are_games_still_in_progress(today_str, sport=sport):
+                postponed = postpone_daily_schedule(
+                    today_str,
+                    current_hm=current_hm,
+                    base_update_time=base_update_hm
+                )
+                query_open_time = postponed["query_open_time"]
+                notice_prefix = f"因稍早或當前仍有比賽正在進行，請於{query_open_time}後再次查詢"
+                target_date = fallback_prev_date
+                is_today_query = False
+
+        try:
+            image_exists, filenames = self._check_and_generate_images(
+                league_id=league_id,
+                sport=sport,
+                image_dir=image_dir,
+                target_date=target_date,
+                allow_remote_fetch=True,
+            )
+        except Exception as gip_err:
+            from src.web_agent_fetcher import GamesInProgressError, NoGamesScheduledError
+            if isinstance(gip_err, GamesInProgressError) and is_today_query:
+                postponed = postpone_daily_schedule(
+                    today_str,
+                    current_hm=current_hm,
+                    base_update_time=base_update_hm
+                )
+                query_open_time = postponed["query_open_time"]
+                notice_prefix = f"因稍早或當前仍有比賽正在進行，請於{query_open_time}後再次查詢"
+                target_date = fallback_prev_date
+                is_today_query = False
+                image_exists, filenames = self._check_and_generate_images(
+                    league_id=league_id,
+                    sport=sport,
+                    image_dir=image_dir,
+                    target_date=target_date,
+                    allow_remote_fetch=True,
+                )
+            elif isinstance(gip_err, NoGamesScheduledError):
+                target_date = fallback_prev_date
+                is_today_query = False
+                image_exists, filenames = self._check_and_generate_images(
+                    league_id=league_id,
+                    sport=sport,
+                    image_dir=image_dir,
+                    target_date=target_date,
+                    allow_remote_fetch=True,
+                )
+            else:
+                image_exists, filenames = False, []
+
+        if image_exists:
+            self._reply_stats_images(
+                event=event,
+                configuration=configuration,
+                sport=sport,
+                raw_id=raw_id,
+                target_date=target_date,
+                filenames=filenames,
+                notice_prefix=notice_prefix,
+            )
+        else:
+            if notice_prefix:
+                fallback_text = f"{notice_prefix}\n戰績數據 ({target_date}) 正在更新中或尚未備妥，請稍後重試。"
+            else:
+                fallback_text = f"戰績數據 ({target_date}) 正在更新中或尚未備妥，請稍後重試。"
+            with ApiClient(configuration) as api_client:
+                MessagingApi(api_client).reply_message(
+                    ReplyMessageRequest(
+                        reply_token=event.reply_token,
+                        messages=[TextMessage(text=fallback_text)]
+                    )
+                )

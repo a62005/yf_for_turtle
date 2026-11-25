@@ -3,7 +3,7 @@
 Provides templates for generating structured Flex Messages.
 """
 
-def _create_bubble(body_contents: list) -> dict:
+def create_bubble(body_contents: list) -> dict:
     """Wrap body contents into a Flex Bubble.
 
     Args:
@@ -23,7 +23,7 @@ def _create_bubble(body_contents: list) -> dict:
     }
 
 
-def _create_header(title: str, subtitle: str | None = None) -> dict:
+def create_header(title: str, subtitle: str | None = None) -> dict:
     """Create a header box for Flex Messages.
 
     Args:
@@ -57,7 +57,7 @@ def _create_header(title: str, subtitle: str | None = None) -> dict:
     }
 
 
-def _create_separator(color: str = "#EAEAEA") -> dict:
+def create_separator(color: str = "#EAEAEA") -> dict:
     """Create a refined separator.
 
     Args:
@@ -70,6 +70,11 @@ def _create_separator(color: str = "#EAEAEA") -> dict:
         "type": "separator",
         "color": color
     }
+
+
+_create_bubble = create_bubble
+_create_header = create_header
+_create_separator = create_separator
 
 
 def get_status_color(status: str) -> str:
@@ -523,3 +528,317 @@ def build_button_menu_card(title: str, subtitle: str = None, buttons: list = Non
         body_contents.append(buttons_box)
 
     return _create_bubble(body_contents)
+
+
+def _build_all_play_opponent_row(item: dict, score_color: str) -> dict:
+    opp_name = str(item.get("opp_nickname") or "")
+    is_actual = bool(item.get("is_actual_opponent"))
+    wins = int(item.get("wins", 0))
+    losses = int(item.get("losses", 0))
+    ties = int(item.get("ties", 0))
+    score_str = f"{wins} : {losses} : {ties}" if ties > 0 else f"{wins} : {losses}"
+
+    if is_actual:
+        left_box = {
+            "type": "box",
+            "layout": "horizontal",
+            "alignItems": "center",
+            "spacing": "sm",
+            "flex": 7,
+            "contents": [
+                {
+                    "type": "text",
+                    "text": f"⚔️ {opp_name}",
+                    "size": "sm",
+                    "weight": "bold",
+                    "color": "#111111",
+                    "flex": 0,
+                },
+                {
+                    "type": "box",
+                    "layout": "vertical",
+                    "backgroundColor": "#EBF5FB",
+                    "borderColor": "#AED6F1",
+                    "borderWidth": "1px",
+                    "cornerRadius": "4px",
+                    "paddingStart": "6px",
+                    "paddingEnd": "6px",
+                    "paddingTop": "1px",
+                    "paddingBottom": "1px",
+                    "flex": 0,
+                    "contents": [
+                        {
+                            "type": "text",
+                            "text": "當週對手",
+                            "size": "xxs",
+                            "weight": "bold",
+                            "color": "#2980B9",
+                        }
+                    ],
+                },
+            ],
+        }
+    else:
+        left_box = {
+            "type": "text",
+            "text": opp_name,
+            "size": "sm",
+            "weight": "regular",
+            "color": "#333333",
+            "flex": 7,
+        }
+
+    return {
+        "type": "box",
+        "layout": "horizontal",
+        "alignItems": "center",
+        "contents": [
+            left_box,
+            {
+                "type": "text",
+                "text": score_str,
+                "size": "sm",
+                "weight": "bold",
+                "color": score_color,
+                "align": "end",
+                "flex": 4,
+            },
+        ],
+    }
+
+
+def build_all_play_score_card(
+    title: str,
+    player_info: dict,
+    win_rows: list[dict],
+    tie_rows: list[dict],
+    loss_rows: list[dict],
+) -> dict:
+    """Build an All-Play Score Simulation Flex Message card."""
+    header_contents = [
+        {
+            "type": "text",
+            "text": str(player_info.get("my_nickname") or ""),
+            "weight": "bold",
+            "size": "xl",
+            "color": "#111111",
+        }
+    ]
+    my_official = str(player_info.get("my_official") or "").strip()
+    if my_official:
+        header_contents.append(
+            {
+                "type": "text",
+                "text": my_official,
+                "size": "xs",
+                "color": "#888888",
+            }
+        )
+
+    body_contents = [
+        {
+            "type": "text",
+            "text": title,
+            "weight": "bold",
+            "size": "xxs",
+            "color": "#cccccc",
+            "align": "center",
+            "margin": "xs",
+        },
+        {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "xs",
+            "contents": header_contents,
+        },
+    ]
+
+    groups = [
+        (f"🟢 勝場 ({len(win_rows)})", "#27AE60", win_rows, "#111111"),
+        (f"⚪ 平手 ({len(tie_rows)})", "#7F8C8D", tie_rows, "#555555"),
+        (f"🔴 敗場 ({len(loss_rows)})", "#C0392B", loss_rows, "#666666"),
+    ]
+
+    for group_title, header_color, rows, score_color in groups:
+        if not rows:
+            continue
+        body_contents.append(_create_separator())
+        row_boxes = [_build_all_play_opponent_row(r, score_color) for r in rows]
+        body_contents.append(
+            {
+                "type": "box",
+                "layout": "vertical",
+                "spacing": "xs",
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": group_title,
+                        "weight": "bold",
+                        "size": "sm",
+                        "color": header_color,
+                    },
+                    {
+                        "type": "box",
+                        "layout": "vertical",
+                        "spacing": "xs",
+                        "contents": row_boxes,
+                    },
+                ],
+            }
+        )
+
+    return _create_bubble(body_contents)
+
+
+def build_standings_card(
+    top_tag: str,
+    title: str,
+    subtitle: str,
+    rows: list[dict],
+) -> dict:
+    """Build a League Standings Flex Message card (RK | 玩家 | W-L-T | GB)."""
+    header_contents = [
+        {
+            "type": "text",
+            "text": title,
+            "weight": "bold",
+            "size": "xl",
+            "color": "#111111",
+        }
+    ]
+    if subtitle:
+        header_contents.append(
+            {
+                "type": "text",
+                "text": subtitle,
+                "size": "xs",
+                "color": "#888888",
+            }
+        )
+
+    body_contents = [
+        {
+            "type": "text",
+            "text": top_tag,
+            "weight": "bold",
+            "size": "xxs",
+            "color": "#cccccc",
+            "align": "center",
+            "margin": "xs",
+        },
+        {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "xs",
+            "contents": header_contents,
+        },
+        _create_separator(),
+        {
+            "type": "box",
+            "layout": "horizontal",
+            "contents": [
+                {
+                    "type": "text",
+                    "text": "RK",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "flex": 2,
+                    "align": "start",
+                },
+                {
+                    "type": "text",
+                    "text": "玩家",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "flex": 5,
+                    "align": "start",
+                },
+                {
+                    "type": "text",
+                    "text": "W-L-T",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "flex": 4,
+                    "align": "center",
+                },
+                {
+                    "type": "text",
+                    "text": "GB",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "flex": 3,
+                    "align": "end",
+                },
+            ],
+        },
+        _create_separator(),
+    ]
+
+    row_boxes = []
+    for r in rows or []:
+        wlt_str = str(
+            r.get("wlt")
+            or f"{r.get('wins', 0)}-{r.get('losses', 0)}-{r.get('ties', 0)}"
+        )
+        row_boxes.append(
+            {
+                "type": "box",
+                "layout": "horizontal",
+                "alignItems": "center",
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": str(r.get("rank", "")),
+                        "size": "sm",
+                        "weight": "regular",
+                        "color": "#333333",
+                        "flex": 2,
+                        "align": "start",
+                    },
+                    {
+                        "type": "text",
+                        "text": str(r.get("name", "")),
+                        "size": "sm",
+                        "weight": "regular",
+                        "color": "#333333",
+                        "flex": 5,
+                        "align": "start",
+                    },
+                    {
+                        "type": "text",
+                        "text": wlt_str,
+                        "size": "sm",
+                        "weight": "regular",
+                        "color": "#333333",
+                        "flex": 4,
+                        "align": "center",
+                    },
+                    {
+                        "type": "text",
+                        "text": str(r.get("gb", "-")),
+                        "size": "sm",
+                        "weight": "regular",
+                        "color": "#333333",
+                        "flex": 3,
+                        "align": "end",
+                    },
+                ],
+            }
+        )
+
+    body_contents.append(
+        {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "xs",
+            "contents": row_boxes,
+        }
+    )
+
+    return _create_bubble(body_contents)
+
+

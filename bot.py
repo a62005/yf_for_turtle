@@ -19,8 +19,13 @@ from src.utils.oauth_handler import handle_oauth_callback
 from src.handlers.dispatcher import CommandDispatcher
 from src.handlers.stats_handler import StatsHandler
 from src.handlers.player_handler import PlayerHandler
+from src.handlers.live_player_handler import LivePlayerHandler
 from src.handlers.user_stats_handler import UserStatsHandler
 from src.handlers.matchup_handler import MatchupHandler
+from src.handlers.local_user_stats_handler import LocalUserStatsHandler
+from src.handlers.local_matchup_handler import LocalMatchupHandler
+from src.handlers.local_score_handler import LocalScoreHandler
+from src.handlers.local_standings_handler import LocalStandingsHandler
 from src.handlers.misc_handler import MiscHandler
 from src.handlers.intent_router import IntentRouter
 from src.handlers.football_handler import FootballHandler
@@ -32,6 +37,8 @@ from src.handlers.set_league_id_handler import SetLeagueIdHandler
 from src.handlers.set_nickname_handler import SetNicknameHandler
 from src.handlers.set_time_handler import SetTimeHandler
 from src.handlers.set_prize_handler import SetPrizeHandler
+from src.handlers.whitelist_handler import WhitelistHandler
+from src.web_login_bridge import web_login_bp, bind_web_login_to_set_league_handler
 
 # Load env
 load_dotenv()
@@ -40,6 +47,7 @@ LINE_CHANNEL_ACCESS_TOKEN = os.getenv('LINE_CHANNEL_ACCESS_TOKEN', 'dummy_token'
 SERVER_URL = os.getenv('SERVER_URL', 'http://localhost:5000')
 
 app = Flask(__name__)
+app.register_blueprint(web_login_bp)
 configuration = Configuration(access_token=LINE_CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
 
@@ -47,24 +55,30 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 # 抑制 Flask/Werkzeug 的 HTTP 存取 log，只保留應用程式 log
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
-# Initialize Dispatcher
+# Initialize Dispatcher (保留基礎 ID、管理員與完整 #設置 選單及子功能，並將 #設置聯盟ID 改為驗證網頁登入權限；其餘查詢功能因 Yahoo API 政策改變先註解停用)
 dispatcher = CommandDispatcher()
 dispatcher.register(IdHandler())
 dispatcher.register(StatsHandler())
-dispatcher.register(PlayerHandler())
-dispatcher.register(UserStatsHandler())
-dispatcher.register(MatchupHandler())
+# dispatcher.register(PlayerHandler())
+dispatcher.register(LivePlayerHandler())
+# dispatcher.register(UserStatsHandler())
+# dispatcher.register(MatchupHandler())
+dispatcher.register(LocalUserStatsHandler())
+dispatcher.register(LocalMatchupHandler())
+dispatcher.register(LocalScoreHandler())
+dispatcher.register(LocalStandingsHandler())
 dispatcher.register(MiscHandler())
-dispatcher.register(FootballHandler())
-dispatcher.register(InjuryHandler())
+# dispatcher.register(FootballHandler())
+# dispatcher.register(InjuryHandler())
 dispatcher.register(SuperAdminHandler())
 dispatcher.register(SettingsHandler())
-dispatcher.register(SetLeagueIdHandler())
+dispatcher.register(bind_web_login_to_set_league_handler(SetLeagueIdHandler()))
 dispatcher.register(SetNicknameHandler())
 dispatcher.register(SetTimeHandler())
 dispatcher.register(SetPrizeHandler())
+dispatcher.register(WhitelistHandler())
 
-# Initialize IntentRouter
+# Initialize IntentRouter (支援標準指令、會話以及 @提及 / 單聊之 LLM 語意解析路由)
 intent_router = IntentRouter(dispatcher)
 
 
@@ -206,5 +220,8 @@ if __name__ == "__main__":
             logging.info("Falling back to manual SERVER_URL.")
     else:
         logging.info("No NGROK_AUTHTOKEN found. Using existing SERVER_URL.")
+
+    from src.scheduler import start_daily_scheduler
+    start_daily_scheduler()
 
     app.run(host="0.0.0.0", port=port)
