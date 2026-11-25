@@ -11,6 +11,7 @@ from .base_handler import BaseHandler
 
 from src.config import load_config
 from src.repositories.local_league_data_repository import LocalLeagueDataRepository
+from src.services.command_temporal_parser import CommandTemporalParser, ParsedCommandQuery, TemporalSpec
 from src.utils.cache_utils import load_league_metadata
 from src.utils.path_utils import get_league_daily_dir, get_league_weekly_dir, parse_league_id
 from src.utils.time_utils import (
@@ -37,7 +38,7 @@ def _get_now_tw() -> datetime:
 class LocalUserStatsHandler(BaseHandler):
     """
     本地端玩家數據查詢處理器：
-    負責處理 '#玩家' 與 '#玩家 <玩家名稱>' 指令（僅支援當日與當週戰績數據），
+    負責處理 '#玩家'、'#玩家 <玩家名稱>' 以及日維度（如 '昨天'、'前N天'、'YYYYMMDD'）与週維度（如 '上週'、'前N週'、'W<N>'、'第二週'）歷史查詢指令，
     從本地端 daily 與 weekly JSON 檔案讀取數據，並組裝成與原本 API 版本完全一致的 LINE Flex Message 卡片。
     """
 
@@ -46,47 +47,58 @@ class LocalUserStatsHandler(BaseHandler):
         repository: LocalLeagueDataRepository | None = None,
         renderer: UserStatsFlexRenderer | None = None,
         stat_toolkit: FantasyStatToolkit | None = None,
+        temporal_parser: CommandTemporalParser | None = None,
     ) -> None:
         super().__init__()
         self.pattern = re.compile(r"^#玩家(?:\s+(.+))?$")
         self.repository = repository or LocalLeagueDataRepository()
         self.stat_toolkit = stat_toolkit or FantasyStatToolkit()
         self.renderer = renderer or UserStatsFlexRenderer(toolkit=self.stat_toolkit)
+        self.temporal_parser = temporal_parser or CommandTemporalParser()
 
     @property
     def instruction_desc(self) -> str:
         return """
 - #玩家：列出聯賽所有玩家清單。
 - #玩家 <玩家名稱>：查詢該玩家目前當日與當週的戰績數據。
+- #昨天玩家 <玩家名稱> / #玩家 <玩家名稱> <日期>：查詢該玩家在特定歷史日期的單日表現與所屬週次數據。
+- #上週玩家 <玩家名稱> / #玩家 <玩家名稱> W<週數>：查詢該玩家在特定歷史週次結算日的單日表現與該週最終結算數據。
         """
 
-    def can_handle(self, user_text: str) -> bool:
-        user_text = user_text.strip()
-        match = self.pattern.match(user_text)
-        if not match:
-            return False
-
-        nickname_raw = match.group(1)
-        if not nickname_raw:
-            return True
-
-        nickname = nickname_raw.strip()
+    def _is_valid_nickname(self, nickname: str) -> bool:
         if not nickname:
-            return True
-
+            return False
+        n_lower = nickname.lower()
         mapping = self._load_team_mapping()
-        if nickname in mapping.values():
+        if any(str(v).lower() == n_lower for v in mapping.values()):
             return True
 
         config = load_config()
         league_id = config.get("LEAGUE_ID")
         if league_id:
-            daily_data, _ = self._load_default_local_daily_data(league_id)
+            now_tw = _get_now_tw()
+            if self.repository.is_team_nickname_in_weekly_data(league_id, nickname, now_tw=now_tw):
+                return True
+            daily_data, _ = self.repository.load_default_local_daily_data(league_id, now_tw=now_tw)
             if daily_data:
                 for t in daily_data.get("team_stats", []):
-                    if t.get("name") == nickname or t.get("official_name") == nickname:
+                    if (
+                        str(t.get("name") or "").lower() == n_lower
+                        or str(t.get("official_name") or "").lower() == n_lower
+                    ):
                         return True
         return False
+
+    def parse_command(self, user_text: str) -> ParsedCommandQuery:
+        return self.temporal_parser.parse(
+            user_text,
+            expected_command="玩家",
+            nickname_validator=self._is_valid_nickname,
+        )
+
+    def can_handle(self, user_text: str) -> bool:
+        parsed = self.parse_command(user_text)
+        return parsed.is_valid and parsed.command == "玩家"
 
     @staticmethod
     def _get_stat_raw(stats: dict, key: str) -> Any:
@@ -157,22 +169,26 @@ class LocalUserStatsHandler(BaseHandler):
     def execute(self, event: MessageEvent, configuration: Configuration) -> None:
         try:
             user_text = event.message.text.strip()
-            match = self.pattern.match(user_text)
-            if not match:
+            parsed = self.parse_command(user_text)
+            if not parsed.is_valid or parsed.command != "玩家":
                 return
 
-            nickname_raw = match.group(1)
-            if not nickname_raw or not nickname_raw.strip():
+            nickname = (parsed.target_name or "").strip()
+            temporal = parsed.temporal
+
+            if not nickname:
                 self.reply_player_list(event, configuration, is_matchup=False)
                 return
 
-            nickname = nickname_raw.strip()
             mapping = self._load_team_mapping()
 
             team_id = None
+            n_lower = nickname.lower()
+            display_nickname = nickname
             for t_id, name in mapping.items():
-                if name == nickname:
+                if str(name).lower() == n_lower:
                     team_id = str(t_id)
+                    display_nickname = str(name)
                     break
 
             config = load_config()
@@ -182,31 +198,55 @@ class LocalUserStatsHandler(BaseHandler):
                 return
 
             meta = load_league_metadata(league_id) or {}
+            now_tw = _get_now_tw()
 
-            daily_data, resolved_date = self._load_default_local_daily_data(league_id)
-            if not daily_data:
-                self.reply_text(event, configuration, "查無當天數據")
-                return
+            is_default_current = (
+                temporal.dimension == "default"
+                or (temporal.mode == "day_offset" and (temporal.day_offset or 0) == 0)
+                or (temporal.mode == "week_offset" and (temporal.week_offset or 0) == 0)
+            )
 
-            daily_team = self._find_team_entry(daily_data, team_id, nickname, mapping)
+            if is_default_current:
+                daily_data, resolved_date = self._load_default_local_daily_data(league_id)
+                if not daily_data:
+                    self.reply_text(event, configuration, "查無當天數據")
+                    return
+                file_date = daily_data.get("date") or resolved_date
+                target_week = self._resolve_week_for_date(league_id, file_date, daily_data, config)
+                weekly_data = self._load_matching_weekly_data(league_id, file_date, target_week, config)
+                if weekly_data and weekly_data.get("week") is not None:
+                    try:
+                        target_week = int(weekly_data["week"])
+                    except (ValueError, TypeError):
+                        pass
+            else:
+                daily_data, weekly_data, resolved_date, target_week, is_silent_miss = (
+                    self.repository.load_historical_stats_pair_for_temporal(
+                        league_id=league_id,
+                        temporal=temporal,
+                        now_tw=now_tw,
+                        config=config,
+                        meta=meta,
+                    )
+                )
+                if is_silent_miss or not daily_data:
+                    logging.info(f"[LocalUserStats] 本地找不到指定歷史時間 ({temporal}) 數據，靜默忽略。")
+                    return
+                file_date = daily_data.get("date") or resolved_date
+
+            daily_team = self._find_team_entry(daily_data, team_id, display_nickname, mapping)
+            if not daily_team and display_nickname != nickname:
+                daily_team = self._find_team_entry(daily_data, team_id, nickname, mapping)
             if not daily_team:
                 logging.warning(f"[LocalUserStats] 在本地 daily 數據中找不到玩家: {nickname}")
                 return
 
             if not team_id and daily_team.get("team_id"):
                 team_id = str(daily_team["team_id"])
+                if team_id in mapping:
+                    display_nickname = str(mapping[team_id])
 
-            file_date = daily_data.get("date") or resolved_date
-            target_week = self._resolve_week_for_date(league_id, file_date, daily_data, config)
-            weekly_data = self._load_matching_weekly_data(league_id, file_date, target_week, config)
-
-            if weekly_data and weekly_data.get("week") is not None:
-                try:
-                    target_week = int(weekly_data["week"])
-                except (ValueError, TypeError):
-                    pass
-
-            weekly_team = self._find_team_entry(weekly_data, team_id, nickname, mapping) if weekly_data else None
+            weekly_team = self._find_team_entry(weekly_data, team_id, display_nickname, mapping) if weekly_data else None
             daily_stats = dict(daily_team.get("stats") or {})
             weekly_stats = dict(weekly_team.get("stats") or {}) if weekly_team else dict(daily_stats)
 
@@ -214,11 +254,11 @@ class LocalUserStatsHandler(BaseHandler):
                 daily_team.get("official_name")
                 or (weekly_team.get("official_name") if weekly_team else None)
                 or daily_team.get("name")
-                or nickname
+                or display_nickname
             )
 
             player_info = {
-                "manager_name": nickname,
+                "manager_name": display_nickname,
                 "official_name": official_name,
             }
 
@@ -231,7 +271,7 @@ class LocalUserStatsHandler(BaseHandler):
                 str(target_week),
                 stat_categories=meta.get("stat_categories"),
             )
-            self.reply_flex(event, configuration, f"玩家 {nickname} 數據統計", flex_dict)
+            self.reply_flex(event, configuration, f"玩家 {display_nickname} 數據統計", flex_dict)
         except Exception as e:
             logging.error(f"Failed to execute LocalUserStatsHandler: {e}", exc_info=True)
             return

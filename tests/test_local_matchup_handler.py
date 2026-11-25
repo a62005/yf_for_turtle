@@ -42,6 +42,138 @@ def test_local_matchup_handler_can_handle(mocker, tmp_path):
     assert handler.can_handle("#戰績") is False
 
 
+def test_local_matchup_free_word_order_relative_weeks_and_strict_silence(mocker, tmp_path, mock_event, mock_config):
+    mocker.patch("src.utils.path_utils.DATA_DIR", str(tmp_path))
+    mocker.patch("src.handlers.local_matchup_handler.load_config", return_value={"LEAGUE_ID": "nba.l.123"})
+    mocker.patch(
+        "src.handlers.local_matchup_handler.load_league_metadata",
+        return_value={"start_date": "2026-10-19", "end_date": "2027-04-11", "end_week": 24},
+    )
+    mocker.patch.object(
+        LocalMatchupHandler,
+        "_load_team_mapping",
+        return_value={"1": "小謝", "2": "韋哥", "3": "W2"},
+    )
+    tw_tz = pytz.timezone("Asia/Taipei")
+    # 當前時間為 2026-11-11 15:00 (台灣 11/11 -> 美西 11/10 -> Week 4)
+    mocker.patch(
+        "src.handlers.local_matchup_handler._get_now_tw",
+        return_value=tw_tz.localize(datetime(2026, 11, 11, 15, 0, 0)),
+    )
+
+    weekly_dir = tmp_path / "league" / "nba" / "123" / "weekly"
+    weekly_dir.mkdir(parents=True, exist_ok=True)
+
+    # W2 結算日 (2026-11-01)
+    w2_payload = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-01",
+        "week": 2,
+        "matchups": [{"team1_id": "1", "team2_id": "2"}],
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh", "stats": {"PTS": 420, "REB": 120}},
+            {"team_id": "2", "name": "韋哥", "official_name": "Vigo", "stats": {"PTS": 380, "REB": 110}},
+            {"team_id": "3", "name": "W2", "official_name": "Team W2", "stats": {"PTS": 300, "REB": 100}},
+        ],
+    }
+    # W3 結算日 (2026-11-08)
+    w3_payload = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-08",
+        "week": 3,
+        "matchups": [{"team1_id": "1", "team2_id": "3"}],
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh", "stats": {"PTS": 500, "REB": 150}},
+            {"team_id": "2", "name": "韋哥", "official_name": "Vigo", "stats": {"PTS": 410, "REB": 130}},
+            {"team_id": "3", "name": "W2", "official_name": "Team W2", "stats": {"PTS": 480, "REB": 140}},
+        ],
+    }
+    # W4 當週即時 (2026-11-10)
+    w4_payload = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-10",
+        "week": 4,
+        "matchups": [{"team1_id": "3", "team2_id": "2"}],
+        "team_stats": [
+            {"team_id": "1", "name": "小謝", "official_name": "Hsieh", "stats": {"PTS": 200, "REB": 60}},
+            {"team_id": "2", "name": "韋哥", "official_name": "Vigo", "stats": {"PTS": 190, "REB": 55}},
+            {"team_id": "3", "name": "W2", "official_name": "Team W2", "stats": {"PTS": 250, "REB": 80}},
+        ],
+    }
+    (weekly_dir / "date_2026-11-01_weekly.json").write_text(json.dumps(w2_payload), encoding="utf-8")
+    (weekly_dir / "date_2026-11-08_weekly.json").write_text(json.dumps(w3_payload), encoding="utf-8")
+    (weekly_dir / "date_2026-11-10_weekly.json").write_text(json.dumps(w4_payload), encoding="utf-8")
+
+    handler = LocalMatchupHandler()
+    mock_reply_flex = mocker.patch.object(handler, "reply_flex")
+
+    # 1. 自由語序與相對/指定週次 can_handle 皆為 True
+    valid_w3_cmds = [
+        "#上週對戰 小謝",
+        "#對戰 上週 小謝",
+        "#對戰 小謝 上週",
+        "#前一週對戰 小謝",
+        "#上禮拜對戰 小謝",
+    ]
+    for cmd in valid_w3_cmds:
+        assert handler.can_handle(cmd) is True, f"can_handle should be True for {cmd}"
+        mock_reply_flex.reset_mock()
+        mock_event.message.text = cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_called_once()
+        assert "WEEK 3 MATCHUP - 小謝 vs W2" in mock_reply_flex.call_args[0][2]
+
+    valid_w2_cmds = [
+        "#前兩週對戰 小謝",
+        "#上上週對戰 小謝",
+        "#對戰 小謝 兩週前",
+        "#對戰 小謝 week2",
+        "#對戰 小謝 week 2",
+        "#第二週對戰 小謝",
+        "#第2週對戰 小謝",
+        "#W2對戰 小謝",
+    ]
+    for cmd in valid_w2_cmds:
+        assert handler.can_handle(cmd) is True, f"can_handle should be True for {cmd}"
+        mock_reply_flex.reset_mock()
+        mock_event.message.text = cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_called_once()
+        assert "WEEK 2 MATCHUP - 小謝 vs 韋哥" in mock_reply_flex.call_args[0][2]
+
+    # 2. 完整玩家暱稱優先匹配防呆：玩家暱稱本身叫 "W2"，輸入 "#對戰 W2" 應視為查詢玩家 "W2" 的當週 (W4) 對戰，而非彈出選單或靜默
+    assert handler.can_handle("#對戰 W2") is True
+    mock_reply_flex.reset_mock()
+    mock_event.message.text = "#對戰 W2"
+    handler.execute(mock_event, mock_config)
+    mock_reply_flex.assert_called_once()
+    assert "WEEK 4 MATCHUP - W2 vs 韋哥" in mock_reply_flex.call_args[0][2]
+
+    # 3. 違規靜默規則：
+    # - 日維度越界 (#昨天對戰 小謝, #對戰 小謝 20261110, #前一天對戰 小謝)
+    # - 帶時間詞卻未指定有效玩家名稱 (#上週對戰, #對戰 W1, #對戰 上週, #第二週對戰, #本週對戰)
+    # - 多重時間詞衝突 (#對戰 小謝 上週 W2, #上週對戰 小謝 W2)
+    invalid_cmds = [
+        "#昨天對戰 小謝",
+        "#對戰 小謝 20261110",
+        "#前一天對戰 小謝",
+        "#對戰 小謝 11/10",
+        "#上週對戰",
+        "#對戰 上週",
+        "#對戰 W1",
+        "#第二週對戰",
+        "#本週對戰",
+        "#對戰 小謝 上週 W2",
+        "#上週對戰 小謝 W2",
+    ]
+    for cmd in invalid_cmds:
+        assert handler.can_handle(cmd) is False, f"can_handle should be False for {cmd}"
+        mock_reply_flex.reset_mock()
+        mock_event.message.text = cmd
+        handler.execute(mock_event, mock_config)
+        mock_reply_flex.assert_not_called()
+
+
 def test_local_matchup_no_nickname_shows_player_list(mocker, mock_event, mock_config):
     handler = LocalMatchupHandler()
     mock_event.message.text = "#對戰"

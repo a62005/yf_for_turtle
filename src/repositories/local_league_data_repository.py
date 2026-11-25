@@ -1165,10 +1165,16 @@ class LocalLeagueDataRepository:
             for t in teams:
                 if str(t.get("team_id", "")) == str(team_id):
                     return t
+        n_lower = (nickname or "").lower()
         for t in teams:
             t_id = str(t.get("team_id", ""))
             mapped_name = mapping.get(t_id)
-            if nickname in (mapped_name, t.get("name"), t.get("official_name")):
+            cand_names = {
+                str(mapped_name or "").lower(),
+                str(t.get("name") or "").lower(),
+                str(t.get("official_name") or "").lower(),
+            }
+            if n_lower and n_lower in cand_names:
                 return t
         return None
 
