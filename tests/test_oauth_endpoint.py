@@ -83,8 +83,8 @@ def test_oauth_callback_success(mock_app):
         )
         mock_sync_season.assert_called_once_with(mock_fetcher, "77777")
         
-        # 驗證是否對群組調用 Push Message 推播成功訊息
-        mock_api_cls.assert_called_once()
+        # 群組不推播授權成功訊息
+        mock_api_cls.assert_not_called()
 
 def test_oauth_callback_creates_team_mapping_even_if_sync_fails(mock_app):
     mapping_data = {"C_test_group": "nba.l.49432"}

@@ -502,6 +502,10 @@ class RemoteLoginWorker:
     def _notify_line_success(self):
         if not self.chat_id:
             return
+        from src.utils.line_target import is_group_chat
+        if is_group_chat(self.chat_id):
+            logging.info(f"[WEB_LOGIN] 推播目標 {self.chat_id} 為群組，略過登入成功通知推播。")
+            return
         try:
             config = load_config()
             token = config.get("LINE_CHANNEL_ACCESS_TOKEN") or os.getenv("LINE_CHANNEL_ACCESS_TOKEN")

@@ -207,11 +207,59 @@ def test_run_web_agent_push_unauthenticated_sends_login_url_without_fake_image(
 
     # 絕不生成假圖片
     mock_capture.assert_not_called()
-    # 改推播手機登入網址給群組
+    # 群組不推播登入失效通知
+    mock_messaging_api.return_value.push_message.assert_not_called()
+
+
+@patch("src.web_agent_fetcher.capture_html_to_png")
+@patch("src.web_agent_fetcher.WebAgentFetcher.fetch_daily_and_weekly_stats")
+@patch("linebot.v3.messaging.ApiClient")
+@patch("linebot.v3.messaging.MessagingApi")
+def test_run_web_agent_push_unauthenticated_sends_login_url_to_personal_chat(
+    mock_messaging_api,
+    mock_api_client,
+    mock_fetch,
+    mock_capture,
+    tmp_path
+):
+    mock_fetch.side_effect = LeagueWebAuthError("尚未登入或無檢視權限")
+
+    with patch("src.utils.path_utils.DATA_DIR", str(tmp_path)), \
+         patch("src.web_agent_fetcher.load_config", return_value={
+             "LEAGUE_ID": "nba.l.49432",
+             "LINE_CHANNEL_ACCESS_TOKEN": "token_123",
+             "SERVER_URL": "https://example.ngrok.app",
+             "LLM_API_KEY": "key_123"
+         }), \
+         patch("src.web_login_bridge.load_config", return_value={
+             "SERVER_URL": "https://example.ngrok.app"
+         }):
+        run_web_agent_push(league_id="nba.l.49432", reply_to="U_user_49432", target_date="2026-10-20")
+
+    mock_capture.assert_not_called()
     mock_messaging_api.return_value.push_message.assert_called_once()
     push_req = mock_messaging_api.return_value.push_message.call_args[0][0]
-    assert push_req.to == "C_group_49432"
-    assert "https://example.ngrok.app/yahoo/web-login?league_id=nba.l.49432&chat_id=C_group_49432" in push_req.messages[0].text
+    assert push_req.to == "U_user_49432"
+    assert "https://example.ngrok.app/yahoo/web-login?league_id=nba.l.49432&chat_id=U_user_49432" in push_req.messages[0].text
+
+
+def test_is_group_chat():
+    from src.utils.line_target import is_group_chat
+    assert is_group_chat("C123")
+    assert is_group_chat("R123")
+    assert not is_group_chat("U123")
+    assert not is_group_chat("")
+    assert not is_group_chat(None)
+
+
+def test_remote_login_worker_skips_success_push_for_group():
+    from src.web_login_bridge import RemoteLoginWorker
+    worker = RemoteLoginWorker.__new__(RemoteLoginWorker)
+    worker.chat_id = "C_group"
+    worker.league_id = "nba.l.49432"
+    with patch("src.web_login_bridge.MessagingApi") as mock_api:
+        worker._notify_line_success()
+    mock_api.assert_not_called()
 
 
 def test_set_league_id_handler_with_web_login_provides_login_url_when_not_logged_in(tmp_path):

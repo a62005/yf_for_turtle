@@ -174,17 +174,21 @@ def handle_oauth_callback(
         except Exception as e:
             logging.warning(f"[OAUTH] 初始化賽季中繼資料失敗 (將於後續需要時重試): {e}")
         
-    # 5. 主動推播 LINE 通知使用者授權成功
-    try:
-        with ApiClient(configuration) as api_client:
-            line_bot_api = MessagingApi(api_client)
-            msg_text = f"✅ Yahoo 帳號授權成功！已成功啟用此聊天室對聯賽 {league_id} 的資料存取功能。"
-            line_bot_api.push_message(PushMessageRequest(
-                to=chat_id,
-                messages=[TextMessage(text=msg_text)]
-            ))
-    except Exception as e:
-        logging.error(f"[OAUTH] 推送成功通知失敗: {e}")
+    # 5. 主動推播 LINE 通知使用者授權成功 (群組不推播)
+    from src.utils.line_target import is_group_chat
+    if is_group_chat(chat_id):
+        logging.info(f"[OAUTH] 推播目標 {chat_id} 為群組，略過授權成功通知推播。")
+    else:
+        try:
+            with ApiClient(configuration) as api_client:
+                line_bot_api = MessagingApi(api_client)
+                msg_text = f"✅ Yahoo 帳號授權成功！已成功啟用此聊天室對聯賽 {league_id} 的資料存取功能。"
+                line_bot_api.push_message(PushMessageRequest(
+                    to=chat_id,
+                    messages=[TextMessage(text=msg_text)]
+                ))
+        except Exception as e:
+            logging.error(f"[OAUTH] 推送成功通知失敗: {e}")
         
     # 6. 回傳 HTML 網頁
     return HTML_TEMPLATE.replace("{league_id}", league_id), 200
