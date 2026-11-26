@@ -40,6 +40,7 @@ from src.web_login_bridge import (
     is_page_authorized_for_league,
     build_mobile_web_login_url,
     save_and_sync_league_storage_state,
+    save_auth_failure_snapshot,
 )
 
 
@@ -229,6 +230,7 @@ class WebAgentFetcher:
         def _extract_raw_from_page(active_page) -> dict:
             ok, reason = is_page_authorized_for_league(active_page, lid)
             if not ok:
+                save_auth_failure_snapshot(active_page, lid, reason, source="team_mapping")
                 raise LeagueWebAuthError(
                     f"無法存取聯盟 {lid} 網頁 ({reason})，Yahoo 登入狀態已失效或尚未登入。"
                 )
@@ -365,6 +367,7 @@ class WebAgentFetcher:
 
                 ok, reason = is_page_authorized_for_league(page, league_id)
                 if not ok:
+                    save_auth_failure_snapshot(page, league_id, reason, source="scrape")
                     raise LeagueWebAuthError(
                         f"無法存取聯盟 {league_id} 網頁 ({reason})，請透過手機登入網址完成 Yahoo 帳號授權。"
                     )
