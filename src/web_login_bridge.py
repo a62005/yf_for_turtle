@@ -1,5 +1,6 @@
 import os
 import time
+import atexit
 import json
 import queue
 import shutil
@@ -714,6 +715,110 @@ def get_or_create_login_worker(league_id: str, chat_id: str) -> RemoteLoginWorke
             worker = RemoteLoginWorker(league_id=league_id, chat_id=chat_id)
             _ACTIVE_WORKERS[key] = worker
         return worker
+
+
+def shutdown_all_login_workers(timeout: float = 5.0) -> int:
+    """
+    通知所有遠端登入執行緒結束並等待其關閉 Playwright 瀏覽器。
+    在程式結束 (atexit) 時呼叫，避免 daemon 執行緒被強制終止導致 Node driver 寫入已關閉的 pipe (EPIPE)。
+    回傳本次被關閉的執行中 worker 數量。
+    """
+    with _WORKERS_LOCK:
+        workers = list(_ACTIVE_WORKERS.values())
+        _ACTIVE_WORKERS.clear()
+
+    alive = [w for w in workers if w.thread.is_alive()]
+    if not alive:
+        return 0
+
+    logging.info(f"[WEB_LOGIN] 正在關閉 {len(alive)} 個遠端登入瀏覽器會話...")
+    for w in alive:
+        w.closed = True
+        w.status_msg = "系統關閉中，登入會話已結束"
+
+    deadline = time.time() + timeout
+    for w in alive:
+        w.thread.join(max(0.0, deadline - time.time()))
+
+    still_alive = [w for w in alive if w.thread.is_alive()]
+    if still_alive:
+        logging.warning(f"[WEB_LOGIN] 仍有 {len(still_alive)} 個登入瀏覽器未於 {timeout} 秒內關閉")
+    return len(alive)
+
+
+atexit.register(shutdown_all_login_workers)
+
+
+def save_auth_failure_snapshot(page, league_id: str, reason: str, source: str, keep: int = 30) -> str:
+    """
+    登入判定失敗時，保存當下頁面截圖與診斷資訊 (網址、標題、cookie 名稱，不含 cookie 值) 至 logs/auth_failures/，
+    以便事後判斷是被登出、要求驗證或被判定為機器人。回傳截圖路徑，失敗時回傳空字串。
+    """
+    try:
+        from src.utils.path_utils import get_logs_dir
+        snap_dir = os.path.join(get_logs_dir(), "auth_failures")
+        os.makedirs(snap_dir, exist_ok=True)
+
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        safe_lid = str(league_id).replace(".", "_")
+        base = os.path.join(snap_dir, f"{ts}_{source}_{safe_lid}")
+        png_path = f"{base}.png"
+
+        info = {
+            "timestamp": ts,
+            "league_id": league_id,
+            "source": source,
+            "reason": reason,
+            "url": "",
+            "title": "",
+            "cookie_names": [],
+        }
+        try:
+            info["url"] = page.url or ""
+        except Exception:
+            pass
+        try:
+            info["title"] = page.title() or ""
+        except Exception:
+            pass
+        try:
+            info["cookie_names"] = sorted({
+                f"{c.get('domain', '')}:{c.get('name', '')}"
+                for c in page.context.cookies()
+                if "yahoo" in str(c.get("domain", ""))
+            })
+        except Exception:
+            pass
+
+        try:
+            page.screenshot(path=png_path, full_page=True)
+        except Exception as shot_err:
+            png_path = ""
+            info["screenshot_error"] = str(shot_err)
+
+        with open(f"{base}.json", "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=2)
+
+        logging.warning(
+            f"[WEB_AUTH] 已保存登入失效診斷快照: {base}.json (url={info['url']}, title={info['title']})"
+        )
+
+        # 只保留最近 keep 組快照，避免 logs 無限成長
+        try:
+            json_files = sorted(f for f in os.listdir(snap_dir) if f.endswith(".json"))
+            for old in json_files[:-keep] if keep > 0 else []:
+                stem = os.path.splitext(old)[0]
+                for ext in (".json", ".png"):
+                    p = os.path.join(snap_dir, stem + ext)
+                    if os.path.exists(p):
+                        os.remove(p)
+        except Exception:
+            pass
+
+        return png_path
+    except Exception as e:
+        logging.warning(f"[WEB_AUTH] 保存登入失效診斷快照失敗: {e}")
+        return ""
 
 
 REMOTE_LOGIN_HTML = """<!DOCTYPE html>
