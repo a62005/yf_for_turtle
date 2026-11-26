@@ -1933,7 +1933,10 @@ def run_web_agent_push(league_id: str = None, reply_to: str = None, target_date:
             security_manager.set_league_authorized(lid, False)
         except Exception:
             pass
-        if target_chat and config.get("LINE_CHANNEL_ACCESS_TOKEN"):
+        from src.utils.line_target import is_group_chat
+        if target_chat and is_group_chat(target_chat):
+            logging.info(f"[WEB_AGENT] 推播目標 {target_chat} 為群組，略過登入失效通知推播。")
+        elif target_chat and config.get("LINE_CHANNEL_ACCESS_TOKEN"):
             from linebot.v3.messaging import Configuration, ApiClient, MessagingApi, PushMessageRequest, TextMessage
             login_url = build_mobile_web_login_url(lid, target_chat)
             msg_text = (
