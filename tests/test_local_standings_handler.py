@@ -800,6 +800,252 @@ def test_season_end_last_week_standings_and_render_standings_card_week_num_kwarg
     assert bubble["body"]["contents"][1]["contents"][1]["text"] == "截至 W23 官方結算"
 
 
+def test_build_and_render_personal_matchup_history_card_spec():
+    from src.visualizer.flex_builder import build_personal_matchup_history_card
+
+    renderer = MatchupFlexRenderer()
+    player_info = {
+        "my_nickname": "小謝",
+        "my_official": "Hsieh's Team",
+        "date_str": "2026-11-30",
+        "wlt": "32-19-4",
+        "rank": 1,
+    }
+    rows = [
+        {"week": 1, "opp_nickname": "肥儒", "wins": 6, "losses": 5, "ties": 0, "result": "Win", "score": "6:5", "is_live": False},
+        {"week": 2, "opp_nickname": "陳威", "wins": 3, "losses": 4, "ties": 4, "result": "Loss", "score": "3:4:4", "is_live": False},
+        {"week": 3, "opp_nickname": "阿明", "wins": 5, "losses": 5, "ties": 1, "result": "Tie", "score": "5:5:1", "is_live": False},
+        {"week": 4, "opp_nickname": "老王", "wins": 10, "losses": 1, "ties": 0, "result": "Win", "score": "10:1", "is_live": False},
+        {"week": 5, "opp_nickname": "大頭", "wins": 8, "losses": 3, "ties": 0, "result": "Win", "score": "8:3", "is_live": True},
+    ]
+
+    card = renderer.render_personal_matchup_history_card(player_info=player_info, rows=rows)
+    assert card["type"] == "bubble"
+    body_contents = card["body"]["contents"]
+
+    # Top tag
+    assert body_contents[0]["text"] == "SEASON MATCHUP HISTORY"
+
+    # Header box
+    header_box = body_contents[1]
+    assert header_box["contents"][0]["contents"][0]["text"] == "小謝"
+    assert header_box["contents"][0]["contents"][1]["text"] == "2026-11-30"
+    assert header_box["contents"][1]["text"] == "Hsieh's Team"
+    assert header_box["contents"][2]["text"] == "🏆 累積 32-19-4 ｜ 目前排名 #1"
+
+    # Table header: WK | VS | RESULT | SCORE
+    table_header = body_contents[3]
+    assert [c["text"] for c in table_header["contents"]] == ["WK", "VS", "RESULT", "SCORE"]
+    assert [c["flex"] for c in table_header["contents"]] == [3, 4, 3, 3]
+    assert [c["align"] for c in table_header["contents"]] == ["start", "start", "center", "end"]
+
+    # Data rows
+    data_box = body_contents[5]
+    assert len(data_box["contents"]) == 5
+
+    # Row 1: Win 6:5
+    r1 = data_box["contents"][0]["contents"]
+    assert r1[0]["text"] == "1"
+    assert r1[1]["text"] == "肥儒"
+    assert r1[2]["text"] == "Win"
+    assert r1[2]["color"] == "#27AE60"
+    assert r1[3]["text"] == "6:5"
+    assert r1[3]["color"] == "#27AE60"
+
+    # Row 2: Loss 3:4:4
+    r2 = data_box["contents"][1]["contents"]
+    assert r2[0]["text"] == "2"
+    assert r2[1]["text"] == "陳威"
+    assert r2[2]["text"] == "Loss"
+    assert r2[2]["color"] == "#C0392B"
+    assert r2[3]["text"] == "3:4:4"
+    assert r2[3]["color"] == "#C0392B"
+
+    # Row 3: Tie 5:5:1
+    r3 = data_box["contents"][2]["contents"]
+    assert r3[0]["text"] == "3"
+    assert r3[1]["text"] == "阿明"
+    assert r3[2]["text"] == "Tie"
+    assert r3[2]["color"] == "#7F8C8D"
+    assert r3[3]["text"] == "5:5:1"
+    assert r3[3]["color"] == "#7F8C8D"
+
+    # Row 5 (LIVE): week box contains "5" and "LIVE" badge
+    r5 = data_box["contents"][4]["contents"]
+    assert r5[0]["type"] == "box"
+    assert r5[0]["contents"][0]["text"] == "5"
+    assert r5[0]["contents"][1]["contents"][0]["text"] == "LIVE"
+    assert r5[1]["text"] == "大頭"
+    assert r5[1]["weight"] == "bold"
+    assert r5[2]["text"] == "Win"
+    assert r5[3]["text"] == "8:3"
+
+
+def test_local_standings_personal_matchup_history_query_and_temporal_rejection(
+    mocker, tmp_path, mock_event, mock_config
+):
+    from src.handlers.local_standings_handler import LocalStandingsHandler
+
+    mocker.patch("src.utils.path_utils.DATA_DIR", str(tmp_path))
+    mocker.patch("src.handlers.local_standings_handler.load_config", return_value={"LEAGUE_ID": "nba.l.123"})
+    mocker.patch("src.handlers.local_standings_handler.load_league_metadata", return_value=None)
+    mocker.patch.object(
+        LocalStandingsHandler,
+        "_load_team_mapping",
+        return_value={"1": "小謝", "2": "肥儒", "3": "陳威", "4": "阿明"},
+    )
+    tw_tz = pytz.timezone("Asia/Taipei")
+    mocker.patch(
+        "src.handlers.local_standings_handler._get_now_tw",
+        return_value=tw_tz.localize(datetime(2026, 11, 10, 15, 0, 0)),
+    )
+
+    weekly_dir = tmp_path / "league" / "nba" / "123" / "weekly"
+    weekly_dir.mkdir(parents=True, exist_ok=True)
+
+    # Week 1: 小謝(1) vs 肥儒(2) -> 6:3 (Win)
+    w1_data = {
+        "league_id": "nba.l.123",
+        "date": "2026-10-25",
+        "week": 1,
+        "matchups": [
+            {"team1_id": "1", "team2_id": "2"},
+            {"team1_id": "3", "team2_id": "4"},
+        ],
+        "team_stats": [
+            {
+                "team_id": "1",
+                "name": "小謝",
+                "official_name": "Hsieh Team",
+                "stats": {
+                    "FG%": 0.500, "FT%": 0.800, "3PTM": 50, "PTS": 500,
+                    "REB": 200, "AST": 150, "ST": 30, "BLK": 15, "TO": 70,
+                },
+            },
+            {
+                "team_id": "2",
+                "name": "肥儒",
+                "official_name": "FatRu Team",
+                "stats": {
+                    "FG%": 0.450, "FT%": 0.750, "3PTM": 40, "PTS": 450,
+                    "REB": 180, "AST": 140, "ST": 40, "BLK": 25, "TO": 60,
+                },
+            },
+            {
+                "team_id": "3",
+                "name": "陳威",
+                "official_name": "Chen Team",
+                "stats": {
+                    "FG%": 0.480, "FT%": 0.780, "3PTM": 45, "PTS": 480,
+                    "REB": 190, "AST": 130, "ST": 35, "BLK": 20, "TO": 65,
+                },
+            },
+            {
+                "team_id": "4",
+                "name": "阿明",
+                "official_name": "Ming Team",
+                "stats": {
+                    "FG%": 0.460, "FT%": 0.760, "3PTM": 42, "PTS": 460,
+                    "REB": 185, "AST": 125, "ST": 32, "BLK": 18, "TO": 68,
+                },
+            },
+        ],
+    }
+    (weekly_dir / "date_2026-10-25_weekly.json").write_text(
+        json.dumps(w1_data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    # Week 2 (LIVE): 小謝(1) vs 陳威(3) -> 3:4:2 (Loss with ties)
+    w2_data = {
+        "league_id": "nba.l.123",
+        "date": "2026-11-09",
+        "week": 2,
+        "matchups": [
+            {"team1_id": "1", "team2_id": "3"},
+            {"team1_id": "2", "team2_id": "4"},
+        ],
+        "team_stats": [
+            {
+                "team_id": "1",
+                "name": "小謝",
+                "official_name": "Hsieh Team",
+                "stats": {
+                    "FG%": 0.480, "FT%": 0.800, "3PTM": 40, "PTS": 400,
+                    "REB": 180, "AST": 120, "ST": 25, "BLK": 15, "TO": 50,
+                },
+            },
+            {
+                "team_id": "3",
+                "name": "陳威",
+                "official_name": "Chen Team",
+                "stats": {
+                    "FG%": 0.490, "FT%": 0.820, "3PTM": 45, "PTS": 420,
+                    "REB": 180, "AST": 120, "ST": 20, "BLK": 10, "TO": 60,
+                },
+            },
+            {
+                "team_id": "2",
+                "name": "肥儒",
+                "official_name": "FatRu Team",
+                "stats": {"PTS": 300},
+            },
+            {
+                "team_id": "4",
+                "name": "阿明",
+                "official_name": "Ming Team",
+                "stats": {"PTS": 290},
+            },
+        ],
+    }
+    (weekly_dir / "date_2026-11-09_weekly.json").write_text(
+        json.dumps(w2_data, ensure_ascii=False), encoding="utf-8"
+    )
+
+    handler = LocalStandingsHandler()
+
+    # 驗證指令解析：支援 #積分 <玩家>，且明確拒絕 #積分 <玩家> W2 或 #上週積分 <玩家>
+    assert handler.can_handle("#積分 小謝") is True
+    assert handler.can_handle("#積分小謝") is True
+    assert handler.can_handle("#積分 肥儒") is True
+    assert handler.can_handle("#積分 路人甲") is False
+    assert handler.can_handle("#積分 小謝 W2") is False
+    assert handler.can_handle("#上週積分 小謝") is False
+    assert handler.can_handle("#積分上週 小謝") is False
+
+    mock_reply_flex = mocker.patch.object(handler, "reply_flex")
+    mock_event.message.text = "#積分 小謝"
+    handler.execute(mock_event, mock_config)
+
+    mock_reply_flex.assert_called_once()
+    alt_text = mock_reply_flex.call_args[0][2]
+    bubble = mock_reply_flex.call_args[0][3]
+    assert alt_text == "SEASON MATCHUP HISTORY - 小謝"
+    b_contents = bubble["body"]["contents"]
+    assert b_contents[0]["text"] == "SEASON MATCHUP HISTORY"
+    assert b_contents[1]["contents"][0]["contents"][0]["text"] == "小謝"
+    assert b_contents[1]["contents"][0]["contents"][1]["text"] == "2026-11-10"
+    assert b_contents[1]["contents"][1]["text"] == "Hsieh Team"
+    assert "累積 9-7-2" in b_contents[1]["contents"][2]["text"]
+
+    rows_box = b_contents[5]["contents"]
+    assert len(rows_box) == 2
+    # W1: 1 | 肥儒 | Win | 6:3
+    r1_cols = rows_box[0]["contents"]
+    assert r1_cols[0]["text"] == "1"
+    assert r1_cols[1]["text"] == "肥儒"
+    assert r1_cols[2]["text"] == "Win"
+    assert r1_cols[3]["text"] == "6:3"
+    # W2 (LIVE): 2 [LIVE] | 陳威 | Loss | 3:4:2
+    r2_cols = rows_box[1]["contents"]
+    assert r2_cols[0]["type"] == "box"
+    assert r2_cols[0]["contents"][0]["text"] == "2"
+    assert r2_cols[0]["contents"][1]["contents"][0]["text"] == "LIVE"
+    assert r2_cols[1]["text"] == "陳威"
+    assert r2_cols[2]["text"] == "Loss"
+    assert r2_cols[3]["text"] == "3:4:2"
+
+
+
 
 
 

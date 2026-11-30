@@ -2,6 +2,7 @@ from src.services.fantasy_stat_toolkit import FantasyStatToolkit
 from src.visualizer.flex_builder import (
     build_all_play_score_card,
     build_matchup_comparison_card,
+    build_personal_matchup_history_card,
     build_standings_card,
 )
 from src.visualizer.processor import is_mlb_pitcher_stat
@@ -123,5 +124,18 @@ class MatchupFlexRenderer:
             title="🏆 聯盟積分排名",
             subtitle=subtitle,
             rows=rows,
+        )
+
+    def render_personal_matchup_history_card(
+        self,
+        player_info: dict,
+        rows: list[dict] | None = None,
+        date_str: str | None = None,
+    ) -> dict:
+        return build_personal_matchup_history_card(
+            top_tag="SEASON MATCHUP HISTORY",
+            player_info=player_info,
+            rows=rows or [],
+            date_str=date_str,
         )
 

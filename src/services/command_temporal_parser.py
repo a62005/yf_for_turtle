@@ -431,9 +431,9 @@ class CommandTemporalParser:
                         continue
                     prefix_specs = p_specs
 
-                # 2. 針對 #對戰 / #比分 / #玩家：若無前置時間詞，且後置字串整體直接命中合法玩家暱稱，優先視為該玩家之預設當前查詢
+                # 2. 針對 #對戰 / #比分 / #玩家 / #積分：若無前置時間詞，且後置字串整體直接命中合法玩家暱稱，優先視為該玩家之預設當前查詢
                 if (
-                    cmd in ("對戰", "比分", "玩家")
+                    cmd in ("對戰", "比分", "玩家", "積分")
                     and not prefix_specs
                     and suffix
                     and nickname_validator is not None
@@ -473,9 +473,23 @@ class CommandTemporalParser:
                     )
 
                 if cmd == "積分":
-                    if s_rem != "" or temporal.dimension == "day":
+                    if temporal.dimension == "day":
                         matched_invalid_cmd = cmd
                         continue
+                    if s_rem != "":
+                        if temporal.dimension != "default":
+                            # 個人逐週積分戰績不支援搭配時間詞（如 #上週積分 小謝 或 #積分 小謝 W3）
+                            matched_invalid_cmd = cmd
+                            continue
+                        if nickname_validator is None or not nickname_validator(s_rem):
+                            matched_invalid_cmd = cmd
+                            continue
+                        return ParsedCommandQuery(
+                            is_valid=True,
+                            command="積分",
+                            target_name=s_rem,
+                            temporal=TemporalSpec(),
+                        )
                     return ParsedCommandQuery(
                         is_valid=True,
                         command="積分",

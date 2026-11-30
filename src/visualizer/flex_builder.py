@@ -802,49 +802,321 @@ def build_standings_card(
 
     row_boxes = []
     for r in rows or []:
+        player_name = str(r.get("name", ""))
         wlt_str = str(
             r.get("wlt")
             or f"{r.get('wins', 0)}-{r.get('losses', 0)}-{r.get('ties', 0)}"
         )
+        row_box = {
+            "type": "box",
+            "layout": "horizontal",
+            "alignItems": "center",
+            "contents": [
+                {
+                    "type": "text",
+                    "text": str(r.get("rank", "")),
+                    "size": "sm",
+                    "weight": "regular",
+                    "color": "#333333",
+                    "flex": 2,
+                    "align": "start",
+                },
+                {
+                    "type": "text",
+                    "text": player_name,
+                    "size": "sm",
+                    "weight": "regular",
+                    "color": "#333333",
+                    "flex": 5,
+                    "align": "start",
+                },
+                {
+                    "type": "text",
+                    "text": wlt_str,
+                    "size": "sm",
+                    "weight": "regular",
+                    "color": "#333333",
+                    "flex": 4,
+                    "align": "center",
+                },
+                {
+                    "type": "text",
+                    "text": str(r.get("gb", "-")),
+                    "size": "sm",
+                    "weight": "regular",
+                    "color": "#333333",
+                    "flex": 3,
+                    "align": "end",
+                },
+            ],
+        }
+        if player_name:
+            row_box["action"] = {
+                "type": "message",
+                "label": player_name[:20],
+                "text": f"#積分 {player_name}",
+            }
+        row_boxes.append(row_box)
+
+    body_contents.append(
+        {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "xs",
+            "contents": row_boxes,
+        }
+    )
+
+    return _create_bubble(body_contents)
+
+
+def build_personal_matchup_history_card(
+    top_tag: str,
+    player_info: dict,
+    rows: list[dict],
+    date_str: str | None = None,
+) -> dict:
+    """Build a Personal Season Matchup History Flex Message card (WK | VS | RESULT | SCORE)."""
+    resolved_date = str(
+        date_str if date_str is not None else (player_info.get("date_str") or "")
+    ).strip()
+    my_nickname = str(player_info.get("my_nickname") or "")
+    name_node = {
+        "type": "text",
+        "text": my_nickname,
+        "weight": "bold",
+        "size": "xl",
+        "color": "#111111",
+    }
+    if resolved_date:
+        top_header_node = {
+            "type": "box",
+            "layout": "horizontal",
+            "alignItems": "flex-end",
+            "contents": [
+                {**name_node, "flex": 1},
+                {
+                    "type": "text",
+                    "text": resolved_date,
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "align": "end",
+                    "flex": 0,
+                },
+            ],
+        }
+    else:
+        top_header_node = name_node
+
+    header_contents = [top_header_node]
+    my_official = str(player_info.get("my_official") or "").strip()
+    if my_official:
+        header_contents.append(
+            {
+                "type": "text",
+                "text": my_official,
+                "size": "xs",
+                "color": "#888888",
+            }
+        )
+
+    wlt_str = str(player_info.get("wlt") or "").strip()
+    rank_val = player_info.get("rank")
+    if wlt_str and rank_val is not None and str(rank_val) != "":
+        summary_text = f"🏆 累積 {wlt_str} ｜ 目前排名 #{rank_val}"
+    elif wlt_str:
+        summary_text = f"🏆 累積 {wlt_str}"
+    else:
+        summary_text = ""
+
+    if summary_text:
+        header_contents.append(
+            {
+                "type": "text",
+                "text": summary_text,
+                "size": "xs",
+                "weight": "bold",
+                "color": "#555555",
+            }
+        )
+
+    body_contents = [
+        {
+            "type": "text",
+            "text": top_tag,
+            "weight": "bold",
+            "size": "xxs",
+            "color": "#cccccc",
+            "align": "center",
+            "margin": "xs",
+        },
+        {
+            "type": "box",
+            "layout": "vertical",
+            "spacing": "xs",
+            "contents": header_contents,
+        },
+        _create_separator(),
+        {
+            "type": "box",
+            "layout": "horizontal",
+            "contents": [
+                {
+                    "type": "text",
+                    "text": "WK",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "flex": 3,
+                    "align": "start",
+                },
+                {
+                    "type": "text",
+                    "text": "VS",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "flex": 4,
+                    "align": "start",
+                },
+                {
+                    "type": "text",
+                    "text": "RESULT",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "flex": 3,
+                    "align": "center",
+                },
+                {
+                    "type": "text",
+                    "text": "SCORE",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#888888",
+                    "flex": 3,
+                    "align": "end",
+                },
+            ],
+        },
+        _create_separator(),
+    ]
+
+    color_by_result = {
+        "Win": "#27AE60",
+        "Loss": "#C0392B",
+        "Tie": "#7F8C8D",
+    }
+
+    row_boxes = []
+    for r in rows or []:
+        week_num = r.get("week", "")
+        opp_name = str(r.get("opp_nickname") or "")
+        wins = int(r.get("wins", 0) or 0)
+        losses = int(r.get("losses", 0) or 0)
+        ties = int(r.get("ties", 0) or 0)
+        is_live = bool(r.get("is_live"))
+
+        result_label = str(r.get("result") or "")
+        if result_label not in color_by_result:
+            if wins > losses:
+                result_label = "Win"
+            elif wins < losses:
+                result_label = "Loss"
+            else:
+                result_label = "Tie"
+
+        score_str = str(
+            r.get("score")
+            or (f"{wins}:{losses}:{ties}" if ties > 0 else f"{wins}:{losses}")
+        )
+        status_color = color_by_result[result_label]
+        row_weight = "bold" if is_live else "regular"
+        row_text_color = "#111111" if is_live else "#333333"
+
+        if is_live:
+            wk_node = {
+                "type": "box",
+                "layout": "horizontal",
+                "alignItems": "center",
+                "spacing": "xs",
+                "flex": 3,
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": str(week_num),
+                        "size": "sm",
+                        "weight": "bold",
+                        "color": "#111111",
+                        "flex": 0,
+                    },
+                    {
+                        "type": "box",
+                        "layout": "vertical",
+                        "backgroundColor": "#EBF5FB",
+                        "borderColor": "#AED6F1",
+                        "borderWidth": "1px",
+                        "cornerRadius": "4px",
+                        "paddingStart": "6px",
+                        "paddingEnd": "6px",
+                        "paddingTop": "1px",
+                        "paddingBottom": "1px",
+                        "flex": 0,
+                        "contents": [
+                            {
+                                "type": "text",
+                                "text": "LIVE",
+                                "size": "xxs",
+                                "weight": "bold",
+                                "color": "#2980B9",
+                            }
+                        ],
+                    },
+                ],
+            }
+        else:
+            wk_node = {
+                "type": "text",
+                "text": str(week_num),
+                "size": "sm",
+                "weight": "regular",
+                "color": "#333333",
+                "flex": 3,
+                "align": "start",
+            }
+
         row_boxes.append(
             {
                 "type": "box",
                 "layout": "horizontal",
                 "alignItems": "center",
                 "contents": [
+                    wk_node,
                     {
                         "type": "text",
-                        "text": str(r.get("rank", "")),
+                        "text": opp_name,
                         "size": "sm",
-                        "weight": "regular",
-                        "color": "#333333",
-                        "flex": 2,
-                        "align": "start",
-                    },
-                    {
-                        "type": "text",
-                        "text": str(r.get("name", "")),
-                        "size": "sm",
-                        "weight": "regular",
-                        "color": "#333333",
-                        "flex": 5,
-                        "align": "start",
-                    },
-                    {
-                        "type": "text",
-                        "text": wlt_str,
-                        "size": "sm",
-                        "weight": "regular",
-                        "color": "#333333",
+                        "weight": row_weight,
+                        "color": row_text_color,
                         "flex": 4,
+                        "align": "start",
+                    },
+                    {
+                        "type": "text",
+                        "text": result_label,
+                        "size": "sm",
+                        "weight": "bold",
+                        "color": status_color,
+                        "flex": 3,
                         "align": "center",
                     },
                     {
                         "type": "text",
-                        "text": str(r.get("gb", "-")),
+                        "text": score_str,
                         "size": "sm",
-                        "weight": "regular",
-                        "color": "#333333",
+                        "weight": "bold",
+                        "color": status_color,
                         "flex": 3,
                         "align": "end",
                     },

@@ -2102,3 +2102,249 @@ class LocalLeagueDataRepository:
 
         return None, None, False, None, True
 
+    def load_personal_matchup_history_for_query(
+        self,
+        league_id: str,
+        target_nickname: str,
+        config: dict | None = None,
+        now_tw: datetime | None = None,
+        team_mapping: dict | None = None,
+        meta: dict | None = None,
+        comparator=None,
+    ) -> dict | None:
+        """
+        載入指定玩家的當季逐週對戰成績紀錄 (W1 ~ 目前最新週次)：
+        回傳:
+        {
+            "player_info": {
+                "team_id": str,
+                "my_nickname": str,
+                "my_official": str,
+                "date_str": str,
+                "wlt": str,
+                "rank": int | str | None,
+            },
+            "rows": [
+                {
+                    "week": int,
+                    "opp_team_id": str,
+                    "opp_nickname": str,
+                    "opp_official": str,
+                    "wins": int,
+                    "losses": int,
+                    "ties": int,
+                    "result": "Win" | "Loss" | "Tie",
+                    "score": str,
+                    "is_live": bool,
+                },
+                ...
+            ],
+        }
+        若找不到當季 weekly 對戰資料或找不到該玩家則回傳 None。
+        """
+        from src.services.fantasy_stat_toolkit import FantasyStatComparator
+
+        if not league_id or not target_nickname:
+            return None
+
+        config = config or {}
+        now_tw = now_tw or _get_now_tw()
+        team_mapping = team_mapping if team_mapping is not None else self._load_team_mapping(league_id)
+        comp = comparator or FantasyStatComparator()
+
+        final_by_week, season_start_yahoo, season_end_yahoo, end_week, meta_obj, is_stale_meta = (
+            self._collect_current_season_weekly_entries(
+                league_id=league_id,
+                config=config,
+                meta=meta,
+                now_tw=now_tw,
+            )
+        )
+
+        preferred_tw_date = get_stats_rule_date(now_tw)
+        live_weekly_data = self.load_local_weekly_data(
+            league_id,
+            preferred_tw_date=preferred_tw_date,
+            now_tw=now_tw,
+        )
+        if live_weekly_data:
+            w_date = str(live_weekly_data.get("date") or "")
+            if season_start_yahoo and w_date and w_date < season_start_yahoo:
+                live_weekly_data = None
+            elif season_end_yahoo and w_date and w_date > season_end_yahoo:
+                live_weekly_data = None
+
+        week_payloads: dict[int, tuple[dict, str]] = {
+            w: (entry.payload, entry.yahoo_date) for w, entry in final_by_week.items()
+        }
+        if live_weekly_data:
+            live_w = self.resolve_week_number(league_id, live_weekly_data, config, meta=meta_obj)
+            live_y_date = str(live_weekly_data.get("date") or "")
+            if live_w not in week_payloads or (live_y_date and live_y_date >= week_payloads[live_w][1]):
+                week_payloads[live_w] = (live_weekly_data, live_y_date)
+
+        if not week_payloads:
+            return None
+
+        max_week = max(week_payloads.keys())
+        latest_snap = self._load_valid_standings_snapshot(
+            league_id=league_id,
+            filename="latest_standings.json",
+            season_start_yahoo=season_start_yahoo,
+            team_mapping=team_mapping,
+        )
+        exact_max_snap = self._load_valid_standings_snapshot(
+            league_id=league_id,
+            filename=f"week_{max_week}_standings.json",
+            season_start_yahoo=season_start_yahoo,
+            team_mapping=team_mapping,
+        )
+        is_max_week_settled = bool(
+            (exact_max_snap and int(exact_max_snap.get("completed_week") or 0) >= max_week)
+            or (latest_snap and int(latest_snap.get("completed_week") or 0) >= max_week)
+        )
+
+        stat_categories = None if is_stale_meta else (meta_obj.get("stat_categories") or None)
+        n_lower = target_nickname.strip().lower()
+
+        target_tid: str | None = None
+        my_nickname: str = target_nickname
+        my_official: str = ""
+
+        # 先從最新週往回找目標玩家的 team_id 與顯示名稱
+        for w_num in sorted(week_payloads.keys(), reverse=True):
+            payload, _ = week_payloads[w_num]
+            for idx, t in enumerate(payload.get("team_stats") or [], 1):
+                tid = str(t.get("team_id") or idx)
+                raw_name = str(t.get("name") or f"Team {tid}")
+                off_name = str(t.get("official_name") or raw_name)
+                disp_name = str(team_mapping.get(tid, raw_name))
+                cand_names = {disp_name.lower(), raw_name.lower(), off_name.lower()}
+                if n_lower in cand_names:
+                    target_tid = tid
+                    my_nickname = disp_name
+                    my_official = off_name
+                    break
+            if target_tid is not None:
+                break
+
+        if target_tid is None:
+            for tid, mapped_name in team_mapping.items():
+                if str(mapped_name).strip().lower() == n_lower:
+                    target_tid = str(tid)
+                    my_nickname = str(mapped_name)
+                    break
+
+        if target_tid is None:
+            return None
+
+        history_rows: list[dict] = []
+        latest_yahoo_date = ""
+        cum_w, cum_l, cum_t = 0, 0, 0
+
+        for w_num in sorted(week_payloads.keys()):
+            payload, y_date = week_payloads[w_num]
+            if y_date and y_date >= latest_yahoo_date:
+                latest_yahoo_date = y_date
+
+            matchups = self.build_matchups_from_weekly_data(payload, team_mapping)
+            my_team_obj = None
+            opp_team_obj = None
+            for m in matchups:
+                t1 = m.get("team1") or {}
+                t2 = m.get("team2") or {}
+                if str(t1.get("team_id", "")) == target_tid:
+                    my_team_obj = t1
+                    opp_team_obj = t2
+                    break
+                if str(t2.get("team_id", "")) == target_tid:
+                    my_team_obj = t2
+                    opp_team_obj = t1
+                    break
+
+            if not my_team_obj or not opp_team_obj:
+                continue
+
+            if not my_official and my_team_obj.get("official_name"):
+                my_official = str(my_team_obj["official_name"])
+
+            comp_res = comp.compare_stats(
+                my_team_obj.get("stats") or {},
+                opp_team_obj.get("stats") or {},
+                stat_categories=stat_categories,
+            )
+            wins = int(comp_res["wins"])
+            losses = int(comp_res["losses"])
+            ties = int(comp_res["ties"])
+            cum_w += wins
+            cum_l += losses
+            cum_t += ties
+
+            if wins > losses:
+                result_str = "Win"
+            elif wins < losses:
+                result_str = "Loss"
+            else:
+                result_str = "Tie"
+
+            score_str = f"{wins}:{losses}:{ties}" if ties > 0 else f"{wins}:{losses}"
+            is_live_row = (w_num == max_week) and (not is_max_week_settled)
+
+            history_rows.append({
+                "week": int(w_num),
+                "opp_team_id": str(opp_team_obj.get("team_id", "")),
+                "opp_nickname": str(opp_team_obj.get("name") or ""),
+                "opp_official": str(opp_team_obj.get("official_name") or ""),
+                "wins": wins,
+                "losses": losses,
+                "ties": ties,
+                "result": result_str,
+                "score": score_str,
+                "is_live": is_live_row,
+            })
+
+        if not history_rows:
+            return None
+
+        # 結合 load_standings_for_query 取得該玩家目前的累積總戰績與排名
+        standings_rows, _, _, as_of_date, _ = self.load_standings_for_query(
+            league_id=league_id,
+            config=config,
+            now_tw=now_tw,
+            week_mode=None,
+            week_num=None,
+            team_mapping=team_mapping,
+            meta=meta_obj,
+            comparator=comp,
+        )
+        player_rank = None
+        player_wlt = f"{cum_w}-{cum_l}-{cum_t}"
+        if standings_rows:
+            for sr in standings_rows:
+                if str(sr.get("team_id", "")) == target_tid or str(sr.get("name", "")).lower() == my_nickname.lower():
+                    player_rank = sr.get("rank")
+                    player_wlt = str(sr.get("wlt") or player_wlt)
+                    if not my_official and sr.get("official_name"):
+                        my_official = str(sr["official_name"])
+                    break
+
+        display_date = as_of_date or ""
+        if not display_date and latest_yahoo_date:
+            try:
+                display_date = _yahoo_date_to_tw_date(latest_yahoo_date)
+            except Exception:
+                display_date = latest_yahoo_date
+
+        return {
+            "player_info": {
+                "team_id": target_tid,
+                "my_nickname": my_nickname,
+                "my_official": my_official or my_nickname,
+                "date_str": display_date,
+                "wlt": player_wlt,
+                "rank": player_rank,
+            },
+            "rows": history_rows,
+        }
+
+
