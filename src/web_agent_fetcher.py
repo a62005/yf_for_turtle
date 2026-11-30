@@ -439,9 +439,11 @@ class WebAgentFetcher:
         meta["date_to_week"] = dict(sorted(date_to_week.items(), key=lambda kv: kv[0]))
 
         try:
+            from src.utils.cache_utils import propagate_sport_season_schedule
             save_league_metadata(meta, league_id)
+            propagate_sport_season_schedule(league_id, meta)
             logging.info(
-                f"[WEB_AGENT] 已同步聯盟 {league_id} 賽季週次表至 metadata.json "
+                f"[WEB_AGENT] 已同步聯盟 {league_id} (及同運動項目) 賽季週次表至 metadata.json "
                 f"(涵蓋 {len(meta['week_dates'])} 週, {len(meta['date_to_week'])} 天)"
             )
         except Exception as e:
@@ -451,7 +453,7 @@ class WebAgentFetcher:
 
     def _scrape_league_pages(self, league_id: str, target_date: str) -> dict:
         """透過已登入的 Playwright 瀏覽器開啟聯盟頁面，驗證權限後擷取當週對戰表與各隊當日數據表格內容。"""
-        from src.utils.cache_utils import load_league_metadata
+        from src.utils.cache_utils import load_league_metadata, load_shared_sport_season_schedule, save_league_metadata
 
         sport, raw_id, base_url = build_league_url(league_id)
         sport_slug = "b1" if sport == "mlb" else "nba"
@@ -465,6 +467,26 @@ class WebAgentFetcher:
             or (existing_end and target_date > existing_end)
             or (target_date not in existing_d2w)
         )
+
+        # 若當前聯盟尚未有當季完整週次表，但同運動項目 (如其他 NBA 聯盟) 已抓過當季賽程，直接秒級複用，無須重複對 Yahoo 發送全季請求
+        if need_full_season_sync:
+            shared_sched = load_shared_sport_season_schedule(league_id)
+            shared_d2w = (shared_sched or {}).get("date_to_week") or {}
+            if shared_d2w and target_date in shared_d2w:
+                existing_meta = dict(existing_meta)
+                for k in ("season", "start_date", "end_date", "end_week", "week_dates", "date_to_week", "sport"):
+                    if shared_sched.get(k) is not None:
+                        existing_meta[k] = shared_sched[k]
+                existing_meta["league_id"] = league_id
+                existing_meta.setdefault("name", league_id)
+                try:
+                    save_league_metadata(existing_meta, league_id)
+                except Exception:
+                    pass
+                existing_d2w = shared_d2w
+                existing_end = str(existing_meta.get("end_date") or "")
+                need_full_season_sync = False
+                logging.info(f"[WEB_AGENT] 聯盟 {league_id} 直接共用同運動項目 ({sport}) 已同步之當季週次表，免重複抓取。")
 
         logging.info(f"[WEB_AGENT] 啟動瀏覽器前往聯盟首頁: {base_url} (日期: {target_date})")
         with sync_playwright() as p:

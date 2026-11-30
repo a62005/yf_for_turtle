@@ -1240,6 +1240,15 @@ def test_sync_league_metadata_from_web_schedule_and_multi_week_resolution(tmp_pa
     league_dir = tmp_path / "league" / "nba" / "49432"
     league_dir.mkdir(parents=True)
 
+    # 另一個同運動項目 (NBA) 的聯盟 nba.l.49434，驗證只需抓取一次即可跨聯盟自動共用週次表
+    other_league_id = "nba.l.49434"
+    other_league_dir = tmp_path / "league" / "nba" / "49434"
+    other_league_dir.mkdir(parents=True)
+    (other_league_dir / "metadata.json").write_text(
+        json.dumps({"league_id": other_league_id, "name": "Other NBA League", "stat_categories": [{"stat_id": "27", "display_name": "DD", "sort_order": 1}]}),
+        encoding="utf-8",
+    )
+
     # 先寫入一份過期的 2025 舊賽季 metadata.json (當時 W7 僅 7 天)
     stale_meta = {
         "league_id": league_id,
@@ -1286,11 +1295,21 @@ def test_sync_league_metadata_from_web_schedule_and_multi_week_resolution(tmp_pa
         # 保留原有的 stat_categories
         assert synced_meta["stat_categories"] == [{"stat_id": "12", "display_name": "PTS", "sort_order": 1}]
 
-        # 驗證 Week 7 的第一週 (美西 11/30 ~ 12/06) 與第二週 (美西 12/07 ~ 12/13) 在 date_to_week 皆為 Week 7
+        # 驗證週次皆正確
         for d_str in w7_dates:
             assert synced_meta["date_to_week"][d_str] == 7
         for d_str in w8_dates:
             assert synced_meta["date_to_week"][d_str] == 8
+
+        # 驗證同運動項目 (NBA) 的另一個聯盟 nba.l.49434 不需再次抓取，直接自動同步並共用同一份當季週次表，且保留其原有的 stat_categories
+        from src.utils.cache_utils import load_league_metadata
+        other_meta = load_league_metadata(other_league_id)
+        assert other_meta["season"] == "2026"
+        assert other_meta["start_date"] == "2026-10-20"
+        assert other_meta["week_dates"]["7"] == "2026-12-13"
+        assert other_meta["date_to_week"]["2026-12-09"] == 7
+        assert other_meta["stat_categories"] == [{"stat_id": "27", "display_name": "DD", "sort_order": 1}]
+        assert (tmp_path / "league" / "nba" / "season_schedule.json").exists()
 
         repo = LocalLeagueDataRepository()
         tw_tz = pytz.timezone("Asia/Taipei")

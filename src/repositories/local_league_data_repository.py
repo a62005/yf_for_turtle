@@ -284,6 +284,17 @@ class LocalLeagueDataRepository:
         if local_file_week is not None:
             return local_file_week
 
+        if lid and yahoo_date_str:
+            try:
+                from src.utils.cache_utils import load_shared_sport_season_schedule
+                shared_sched = load_shared_sport_season_schedule(lid)
+                if shared_sched:
+                    shared_w = self._lookup_week_from_meta(yahoo_date_str, shared_sched, is_stale_meta=False)
+                    if shared_w is not None:
+                        return shared_w
+            except Exception:
+                pass
+
         if season_start_yahoo and yahoo_date_str:
             try:
                 target_dt = pytz.timezone("US/Pacific").localize(
