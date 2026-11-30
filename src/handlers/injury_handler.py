@@ -1,5 +1,4 @@
 import re
-import json
 import logging
 from linebot.v3.webhooks import MessageEvent
 from linebot.v3.messaging import Configuration
@@ -8,11 +7,15 @@ from .base_handler import BaseHandler
 from src.config import load_config
 from src.fetcher import YahooFantasyFetcher
 import yahoofantasy
+from src.services.live_team_injury_service import LiveTeamInjuryService
 from src.visualizer.flex_builder import build_status_badge_list_card, get_status_color
 
+
 class InjuryHandler(BaseHandler):
-    def __init__(self):
+    def __init__(self, injury_service: LiveTeamInjuryService | None = None):
+        super().__init__()
         self.pattern = re.compile(r"^#傷兵\s*(.+)?$")
+        self.injury_service = injury_service or LiveTeamInjuryService()
 
     @property
     def instruction_desc(self) -> str:
@@ -22,6 +25,42 @@ class InjuryHandler(BaseHandler):
 
     def can_handle(self, user_text: str) -> bool:
         return bool(self.pattern.match(user_text))
+
+    def _fetch_injuries_via_legacy_api(self, config: dict, league_id: str, target_team_id: str) -> tuple[str, list[dict]]:
+        """相容舊版 YahooFantasyFetcher API（作為無網頁登入狀態或舊版測試 Mock 時的備援）。"""
+        fetcher = YahooFantasyFetcher(
+            client_id=config.get("YAHOO_CLIENT_ID"),
+            client_secret=config.get("YAHOO_CLIENT_SECRET"),
+            league_id=league_id,
+        )
+        norm_league_id = fetcher._normalize_league_id(league_id)
+        league = yahoofantasy.League(fetcher.ctx, norm_league_id)
+
+        target_team = None
+        for team in league.teams():
+            if str(getattr(team, "team_id", "")) == str(target_team_id):
+                target_team = team
+                break
+
+        if not target_team:
+            raise LookupError(f"無法在 Yahoo API 獲取對應的 Team ID: {target_team_id}")
+
+        official_name = getattr(target_team, "name", "Unknown Team")
+        injured_players: list[dict] = []
+        for player in target_team.roster().players:
+            status = getattr(player, "status", None)
+            if status and str(status).strip():
+                player_name_obj = getattr(player, "name", None)
+                full_name = getattr(player_name_obj, "full", "Unknown Player") if player_name_obj else "Unknown Player"
+                injury_note = getattr(player, "injury_note", "Injured")
+                injured_players.append(
+                    {
+                        "full_name": full_name,
+                        "status": str(status).strip(),
+                        "injury_note": injury_note,
+                    }
+                )
+        return official_name, injured_players
 
     def execute(self, event: MessageEvent, configuration: Configuration) -> None:
         user_text = event.message.text.strip()
@@ -36,67 +75,66 @@ class InjuryHandler(BaseHandler):
 
         param = param.strip()
         mapping = self._load_team_mapping()
-        
+
         target_team_id = None
         target_manager_name = None
         for tid, nickname in mapping.items():
-            if param.lower() in nickname.lower() or nickname.lower() in param.lower():
+            if param.lower() == str(nickname).lower():
                 target_team_id = tid
-                target_manager_name = nickname
+                target_manager_name = str(nickname)
                 break
-                
+
+        if not target_team_id:
+            for tid, nickname in mapping.items():
+                if param.lower() in str(nickname).lower() or str(nickname).lower() in param.lower():
+                    target_team_id = tid
+                    target_manager_name = str(nickname)
+                    break
+
         if not target_team_id:
             logging.info(f"[InjuryHandler] 未匹配到聯賽玩家: '{param}'，直接略過")
             return
 
         logging.info(f"[InjuryHandler] 開始查詢玩家 '{target_manager_name}' (ID: {target_team_id}) 的傷兵...")
-        
+
         try:
             config = load_config()
             league_id = config["LEAGUE_ID"]
-            fetcher = YahooFantasyFetcher(
-                client_id=config.get("YAHOO_CLIENT_ID"),
-                client_secret=config.get("YAHOO_CLIENT_SECRET"),
-                league_id=league_id
-            )
-            
-            league_id = fetcher._normalize_league_id(league_id)
-            league = yahoofantasy.League(fetcher.ctx, league_id)
-            
-            target_team = None
-            for team in league.teams():
-                if str(getattr(team, "team_id", "")) == str(target_team_id):
-                    target_team = team
-                    break
-                    
-            if not target_team:
-                logging.error(f"[InjuryHandler] 無法在 Yahoo API 獲取對應的 Team ID: {target_team_id}")
-                return
-                
-            injured_players = []
-            for player in target_team.roster().players:
-                status = getattr(player, "status", None)
-                if status and str(status).strip():
-                    injured_players.append(player)
+            try:
+                live_data = self.injury_service.fetch_team_injuries(
+                    league_id=league_id,
+                    team_id=str(target_team_id),
+                    fallback_official_name=target_manager_name,
+                )
+                official_name = live_data.get("official_name") or target_manager_name
+                injured_players = live_data.get("injured_players") or []
+            except Exception as web_err:
+                logging.info(f"[InjuryHandler] 即時網頁傷兵擷取未成功 ({web_err})，嘗試舊版 API 備援...")
+                try:
+                    official_name, injured_players = self._fetch_injuries_via_legacy_api(
+                        config=config,
+                        league_id=league_id,
+                        target_team_id=str(target_team_id),
+                    )
+                except LookupError as le:
+                    logging.error(f"[InjuryHandler] {le}")
+                    return
         except Exception as e:
-            logging.error(f"[InjuryHandler] 獲取傷兵名單時發生 Yahoo API 錯誤: {e}", exc_info=True)
+            logging.error(f"[InjuryHandler] 獲取傷兵名單時發生錯誤: {e}", exc_info=True)
             self.reply_text(event, configuration, "獲取傷兵名單失敗，請稍後再試")
             return
-                
-        official_name = getattr(target_team, "name", "Unknown Team")
-        
+
         items = []
         for p in injured_players:
-            player_name_obj = getattr(p, "name", None)
-            full_name = getattr(player_name_obj, "full", "Unknown Player") if player_name_obj else "Unknown Player"
+            full_name = p.get("full_name") or "Unknown Player"
             abbrev_name = self._abbreviate_player_name(full_name)
-            status = getattr(p, "status", "INJ")
-            injury_note = getattr(p, "injury_note", "Injured")
+            status = p.get("status") or "INJ"
+            injury_note = p.get("injury_note") or "Injured"
             status_color = get_status_color(status)
             items.append((abbrev_name, injury_note, status, status_color))
-            
+
         flex_dict = build_status_badge_list_card(target_manager_name, official_name, items)
-        
+
         self.reply_flex(event, configuration, f"🏥 {target_manager_name} 的傷兵名單", flex_dict)
 
     def _abbreviate_player_name(self, full_name: str) -> str:
