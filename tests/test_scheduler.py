@@ -220,3 +220,85 @@ def test_scheduler_loop_uses_last_game_plus_2hrs_schedule(mock_trigger, tmp_path
     assert observed_states[1]["completed"] is True
     mock_trigger.assert_called_once_with("2026-11-05")
     clear_daily_schedule_state()
+
+
+@patch("src.scheduler.fetch_daily_game_times_tw", return_value=None)
+@patch("src.scheduler.are_games_still_in_progress", return_value=False)
+@patch("src.scheduler.trigger_daily_stats_push")
+def test_scheduler_loop_catches_up_immediately_when_restarted_after_target_time(
+    mock_trigger, mock_in_progress, mock_fetch_times, tmp_path
+):
+    """
+    測試防呆：若預定更新時間為 13:55，但 BOT 在 13:50 被關閉、直到 15:10 才重新啟動，
+    且當日尚未更新完成，排程器啟動後應立即自動補抓一次，並將 completed 設為 True。
+    """
+    clear_daily_schedule_state()
+    stop_event = threading.Event()
+    # 模擬重開機時間已是 15:10 (超過預定的 13:55)
+    fake_now = TAIPEI_TZ.localize(datetime(2026, 12, 1, 15, 10, 0))
+
+    call_count = 0
+
+    def fake_wait(timeout=None):
+        nonlocal call_count
+        call_count += 1
+        if call_count >= 2:
+            stop_event.set()
+            return True
+        return False
+
+    stop_event.wait = MagicMock(side_effect=fake_wait)
+
+    with patch("src.scheduler.DATA_DIR", str(tmp_path)), \
+         patch("src.utils.path_utils.DATA_DIR", str(tmp_path)), \
+         patch("src.scheduler.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now
+        _scheduler_loop(target_time="13:55", poll_interval=0.01, stop_event=stop_event)
+
+    mock_trigger.assert_called_once_with("2026-12-01")
+    st = get_daily_schedule_state("2026-12-01")
+    assert st is not None
+    assert st["completed"] is True
+    clear_daily_schedule_state()
+
+
+@patch("src.scheduler.fetch_daily_game_times_tw", return_value=None)
+@patch("src.scheduler.are_games_still_in_progress", return_value=False)
+@patch("src.scheduler.trigger_daily_stats_push")
+def test_scheduler_loop_skips_catchup_when_today_files_already_exist_on_disk(
+    mock_trigger, mock_in_progress, mock_fetch_times, tmp_path
+):
+    """
+    測試防呆：若 BOT 在下午 16:00 重啟，雖然 daily_schedule_state.json 被重置或遺失，
+    但本地硬碟已經有當天的戰績圖片與 daily/weekly JSON，則直接標記 completed=True，不重複啟動爬蟲。
+    """
+    clear_daily_schedule_state()
+    stop_event = threading.Event()
+    fake_now = TAIPEI_TZ.localize(datetime(2026, 12, 1, 16, 0, 0))
+
+    sec_dir = tmp_path / "security"
+    sec_dir.mkdir(parents=True)
+    (sec_dir / "chat_league_mapping.json").write_text(json.dumps({"C_group": "nba.l.49432"}), encoding="utf-8")
+
+    league_dir = tmp_path / "league" / "nba" / "49432"
+    (league_dir / "image").mkdir(parents=True)
+    (league_dir / "daily").mkdir(parents=True)
+    (league_dir / "weekly").mkdir(parents=True)
+    (league_dir / "image" / "2026-12-01_combined.png").write_bytes(b"png")
+    (league_dir / "daily" / "date_2026-11-30.json").write_text("{}", encoding="utf-8")
+    (league_dir / "weekly" / "date_2026-11-30_weekly.json").write_text("{}", encoding="utf-8")
+
+    stop_event.wait = MagicMock(side_effect=lambda timeout=None: (stop_event.set() or True))
+
+    with patch("src.scheduler.DATA_DIR", str(tmp_path)), \
+         patch("src.utils.path_utils.DATA_DIR", str(tmp_path)), \
+         patch("src.scheduler.datetime") as mock_dt:
+        mock_dt.now.return_value = fake_now
+        _scheduler_loop(target_time="13:55", poll_interval=0.01, stop_event=stop_event)
+
+    mock_trigger.assert_not_called()
+    st = get_daily_schedule_state("2026-12-01")
+    assert st is not None
+    assert st["completed"] is True
+    clear_daily_schedule_state()
+

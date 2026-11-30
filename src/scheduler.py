@@ -15,7 +15,14 @@ import argparse
 from datetime import datetime
 import pytz
 from src.config import load_config
-from src.utils.path_utils import BASE_DIR, DATA_DIR, parse_league_id
+from src.utils.path_utils import (
+    BASE_DIR,
+    DATA_DIR,
+    parse_league_id,
+    get_league_image_dir,
+    get_league_daily_dir,
+    get_league_weekly_dir,
+)
 from src.utils.time_utils import (
     add_minutes_to_hm,
     get_next_schedule_slot,
@@ -283,6 +290,48 @@ def get_bound_chat_leagues() -> dict[str, str]:
     return mapping
 
 
+def are_daily_stats_cached_for_all_bound_leagues(tw_date_str: str) -> bool:
+    """
+    檢查所有已綁定聯盟在指定台灣日期 (tw_date_str) 的戰績圖檔與 daily/weekly JSON 是否皆已存在於本地。
+    用於 BOT 重啟時判斷當日更新是否已實際落盤完成（若僅 state 缺漏或重啟前未抓完，可自動補抓；若檔案皆已齊全則免重複抓取）。
+    """
+    bindings = get_bound_chat_leagues()
+    if not bindings:
+        return False
+
+    unique_lids = {str(lid) for lid in bindings.values() if lid}
+    if not unique_lids:
+        return False
+
+    for lid in unique_lids:
+        sport, _ = parse_league_id(lid)
+        yahoo_date = tw_date_to_yahoo_date(tw_date_str)
+        image_dir = get_league_image_dir(lid)
+        daily_dir = get_league_daily_dir(lid)
+        weekly_dir = get_league_weekly_dir(lid)
+
+        if sport == "mlb":
+            imgs_ok = (
+                os.path.exists(os.path.join(image_dir, f"{tw_date_str}_combined_hitter.png"))
+                and os.path.exists(os.path.join(image_dir, f"{tw_date_str}_combined_pitcher.png"))
+            )
+        else:
+            imgs_ok = os.path.exists(os.path.join(image_dir, f"{tw_date_str}_combined.png"))
+
+        daily_ok = (
+            os.path.exists(os.path.join(daily_dir, f"date_{yahoo_date}.json"))
+            or os.path.exists(os.path.join(daily_dir, f"{yahoo_date}.json"))
+        )
+        weekly_ok = (
+            os.path.exists(os.path.join(weekly_dir, f"date_{yahoo_date}_weekly.json"))
+            or os.path.exists(os.path.join(weekly_dir, f"{yahoo_date}_weekly.json"))
+        )
+        if not (imgs_ok and daily_ok and weekly_ok):
+            return False
+
+    return True
+
+
 def trigger_daily_stats_push(target_date: str = None) -> int:
     """針對所有已綁定聯盟的聊天室觸發 AI Agent 網頁擷取與戰績推播任務。回傳觸發的任務數量。"""
     bindings = get_bound_chat_leagues()
@@ -365,19 +414,27 @@ def _scheduler_loop(target_time: str = "13:55", poll_interval: float = 20.0, sto
 
         if state and state.get("has_games") is False:
             completed_date = today_str
+        elif state and state.get("completed") and are_daily_stats_cached_for_all_bound_leagues(today_str):
+            completed_date = today_str
 
         if (
             completed_date != today_str
-            and current_hm == active_target_time
+            and current_hm >= active_target_time
             and last_attempted_slot != (today_str, active_target_time)
         ):
             last_attempted_slot = (today_str, active_target_time)
             base_update_for_day = (state or {}).get("base_update_time") or target_time
             try:
-                if are_games_still_in_progress(today_str):
+                if are_daily_stats_cached_for_all_bound_leagues(today_str):
+                    mark_daily_schedule_completed(today_str, update_time=active_target_time)
+                    completed_date = today_str
+                    logging.info(
+                        f"[SCHEDULER] 檢測到 {today_str} 所有綁定聯盟之戰績圖檔與 JSON 皆已存在於本地，標記當日排程已完成，略過重複抓取。"
+                    )
+                elif are_games_still_in_progress(today_str):
                     postponed = postpone_daily_schedule(
                         today_str,
-                        current_hm=active_target_time,
+                        current_hm=current_hm,
                         base_update_time=base_update_for_day
                     )
                     active_target_time = postponed["next_update_time"]
@@ -386,10 +443,17 @@ def _scheduler_loop(target_time: str = "13:55", poll_interval: float = 20.0, sto
                         f"自動更新延後半小時至 {active_target_time}（開放查詢時間順延至 {postponed['query_open_time']}）。"
                     )
                 else:
-                    if active_target_time != base_update_for_day or state is not None:
-                        mark_daily_schedule_completed(today_str, update_time=active_target_time)
+                    effective_update_hm = current_hm if current_hm > active_target_time else active_target_time
+                    if effective_update_hm != base_update_for_day or state is not None:
+                        mark_daily_schedule_completed(today_str, update_time=effective_update_hm)
                     completed_date = today_str
-                    logging.info(f"[SCHEDULER] 時間到達 {today_str} {current_hm}，開始執行每日戰績抓取與推播...")
+                    if current_hm > active_target_time:
+                        logging.info(
+                            f"[SCHEDULER] 檢測到當前時間 ({today_str} {current_hm}) 已超過預定更新時間 ({active_target_time}) "
+                            f"且當日戰績尚未完成，立即自動執行補抓任務..."
+                        )
+                    else:
+                        logging.info(f"[SCHEDULER] 時間到達 {today_str} {current_hm}，開始執行每日戰績抓取與推播...")
                     trigger_daily_stats_push(today_str)
             except Exception as e:
                 logging.error(f"[SCHEDULER] 執行每日排程時發生錯誤: {e}")
