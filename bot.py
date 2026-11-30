@@ -52,8 +52,9 @@ configuration = Configuration(access_token=LINE_CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-# 抑制 Flask/Werkzeug 的 HTTP 存取 log，只保留應用程式 log
+# 抑制 Flask/Werkzeug 與 pyngrok 的內部 HTTP 存取 log，只保留應用程式 log
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
+logging.getLogger("pyngrok").setLevel(logging.WARNING)
 
 # Initialize Dispatcher (保留基礎 ID、管理員與完整 #設置 選單及子功能，並將 #設置聯盟ID 改為驗證網頁登入權限；其餘查詢功能因 Yahoo API 政策改變先註解停用)
 dispatcher = CommandDispatcher()
