@@ -187,7 +187,11 @@ def test_llm_agent_resolve_manager_from_roster_and_cache(mock_generate_json):
         assert matched2 == "Andy"
         assert mock_generate_json.call_count == 1
 
-        # 若 LLM 回傳不在清冊內的名字或 null -> 回傳 None
+        # 若 LLM 回傳不在清冊內的名字或 null（例如僅首字相同但尾音完全不符的「安溝」或球員綽號「泳池」） -> 回傳 None
         mock_generate_json.return_value = {"matched_name": None}
+        assert agent.resolve_manager_from_roster("安溝", roster_names=roster) is None
+        prompt_sent = mock_generate_json.call_args[0][0]
+        assert "絕對禁止只因為第一個字或單一音節相同就強行配對" in prompt_sent
+        assert "安溝" in prompt_sent
         assert agent.resolve_manager_from_roster("泳池", roster_names=roster) is None
 
