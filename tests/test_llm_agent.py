@@ -167,3 +167,27 @@ def test_llm_agent_intent_cache_hit(mock_generate_json):
         assert res1 == res2
         # 第二次查詢相同內容與上下文應命中快取，不重複呼叫 LLM API
         assert mock_generate_json.call_count == 1
+
+
+@patch('src.llm.gemini.GeminiProvider.generate_json')
+def test_llm_agent_resolve_manager_from_roster_and_cache(mock_generate_json):
+    mock_generate_json.return_value = {"matched_name": "Andy"}
+
+    with patch.dict('os.environ', {'LLM_API_KEY': 'fake_key', 'LLM_MODEL': 'gemini-3.5-flash'}, clear=True):
+        agent = LLMAgent()
+        roster = ["韋哥", "Andy", "Serjinler", "Jason", "Covi"]
+
+        # 第一次解析「安迪」 -> 呼叫 LLM 並對齊回傳清冊中的 "Andy"
+        matched1 = agent.resolve_manager_from_roster("安迪", roster_names=roster)
+        assert matched1 == "Andy"
+        assert mock_generate_json.call_count == 1
+
+        # 第二次解析相同名稱與清冊 -> 命中快取，不再呼叫 LLM
+        matched2 = agent.resolve_manager_from_roster("安迪", roster_names=roster)
+        assert matched2 == "Andy"
+        assert mock_generate_json.call_count == 1
+
+        # 若 LLM 回傳不在清冊內的名字或 null -> 回傳 None
+        mock_generate_json.return_value = {"matched_name": None}
+        assert agent.resolve_manager_from_roster("泳池", roster_names=roster) is None
+

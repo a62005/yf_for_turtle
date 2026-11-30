@@ -918,12 +918,15 @@ def test_whitelist_handler_and_intent_router_cleanup():
     assert "#新增白名單成員" not in dispatcher.get_all_instruction_descs()
 
 
-def test_normalize_routed_command_transliteration_and_roster_matching():
+def test_normalize_routed_command_llm_roster_matching():
     from src.handlers.dispatcher import CommandDispatcher
     from src.handlers.intent_router import IntentRouter
 
     dispatcher = CommandDispatcher()
     router = IntentRouter(dispatcher)
+
+    # 確保已移除寫死字典 _COMMON_MANAGER_TRANSLITERATIONS
+    assert not hasattr(IntentRouter, "_COMMON_MANAGER_TRANSLITERATIONS")
 
     mock_roster = {
         "1": "韋哥",
@@ -936,25 +939,39 @@ def test_normalize_routed_command_transliteration_and_roster_matching():
         "8": "李多慧附屬籃球隊",
     }
 
-    with patch.object(router, "_load_team_mapping", return_value=mock_roster):
-        # 1. 中文音譯自動校準為清冊官方英文名稱 (#積分 / #對戰 / #比分 / #玩家 / #傷兵)
+    def fake_llm_roster_resolve(candidate, roster_names=None):
+        llm_simulated_map = {
+            "安迪": "Andy",
+            "傑森": "Jason",
+            "摳比": "Covi",
+            "瑟金勒": "Serjinler",
+        }
+        return llm_simulated_map.get(candidate)
+
+    with patch.object(router, "_load_team_mapping", return_value=mock_roster), \
+         patch.object(router.llm_agent, "resolve_manager_from_roster", side_effect=fake_llm_roster_resolve) as mock_llm_resolve:
+        # 1. 字面未命中清冊時，自動透過 LLM 對齊清冊官方名稱 (#積分 / #對戰 / #比分 / #玩家 / #傷兵)
         assert router._normalize_routed_command("#積分 安迪") == "#積分 Andy"
-        assert router._normalize_routed_command("#對戰 安迪") == "#對戰 Andy"
+        assert router._normalize_routed_command("#對戰 瑟金勒") == "#對戰 Serjinler"
         assert router._normalize_routed_command("#比分 傑森 W2") == "#比分 Jason W2"
         assert router._normalize_routed_command("#上週對戰 安迪") == "#上週對戰 Andy"
         assert router._normalize_routed_command("#玩家 安迪 昨天") == "#玩家 Andy 昨天"
         assert router._normalize_routed_command("#傷兵 安迪") == "#傷兵 Andy"
         assert router._normalize_routed_command("#積分 摳比") == "#積分 Covi"
+        assert mock_llm_resolve.called
 
-        # 2. 大小寫不一致自動校準為清冊標準名稱
+        # 2. 大小寫不一致直接字面校準為清冊標準名稱（不需額外呼叫 LLM）
+        mock_llm_resolve.reset_mock()
         assert router._normalize_routed_command("#積分 andy") == "#積分 Andy"
         assert router._normalize_routed_command("#對戰 covi") == "#對戰 Covi"
+        mock_llm_resolve.assert_not_called()
 
-        # 3. 唯一長隊名簡稱自動校準為清冊完整名稱
+        # 3. 唯一長隊名簡稱直接校準為清冊完整名稱（不需額外呼叫 LLM）
         assert router._normalize_routed_command("#對戰 李多慧") == "#對戰 李多慧附屬籃球隊"
         assert router._normalize_routed_command("#積分 李多慧") == "#積分 李多慧附屬籃球隊"
+        mock_llm_resolve.assert_not_called()
 
-        # 4. 不在聯賽清冊內的 NBA 球員綽號被誤轉為 #玩家 時，自動改派為 #球員
+        # 4. 不在聯賽清冊內的 NBA 球員綽號（LLM 也判定非盟友回傳 None）被誤轉為 #玩家 時，自動改派為 #球員
         assert router._normalize_routed_command("#玩家 泳池") == "#球員 泳池"
 
 

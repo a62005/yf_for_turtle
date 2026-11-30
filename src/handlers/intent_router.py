@@ -164,25 +164,13 @@ class IntentRouter:
         cleaned = re.sub(r'(?i)@(?:bot|linebot|stinkyturtle)\s*', '', cleaned).strip()
         return cleaned
 
-    # 常見中英音譯／諧音別名對照表（key 為小寫標準英文名，value 為常見中文音譯或別名集合）
-    _COMMON_MANAGER_TRANSLITERATIONS: dict[str, tuple[str, ...]] = {
-        "andy": ("安迪",),
-        "jerry": ("傑瑞", "杰瑞"),
-        "jason": ("傑森", "杰森"),
-        "joseph": ("約瑟夫", "喬瑟夫"),
-        "covi": ("摳比", "科比"),
-        "roy": ("羅伊",),
-        "howard": ("霍華德", "豪爾"),
-        "sheng": ("阿勝", "勝哥"),
-    }
-
     def _resolve_canonical_league_manager(self, candidate_name: str) -> str | None:
         """
-        根據聯賽人員清冊 (team_mapping.json) 解析並校準玩家名稱：
+        根據聯賽人員清冊 (team_mapping.json) 解析並校準玩家名稱（完全不依賴寫死字典）：
         1. 精確命中（不分大小寫） -> 回傳清冊標準名稱（例如 'andy' -> 'Andy'）。
-        2. 常見中英音譯命中（例如 '安迪' -> 清冊中的 'Andy'；'傑瑞' -> 清冊中的 'Jerry' 或 'Jerry 傑瑞'）。
-        3. 唯一子字串／簡稱命中（例如 '李多慧' -> 清冊中的 '李多慧附屬籃球隊'），僅在唯一匹配單一玩家時生效。
-        4. 本地最新日數據命中 -> 回傳原名稱。
+        2. 唯一子字串／簡稱命中（例如 '李多慧' -> 清冊中的 '李多慧附屬籃球隊'），僅在唯一匹配單一玩家時生效。
+        3. 本地最新日數據命中 -> 回傳原名稱。
+        4. 若未命中字面清冊，委派 LLMAgent.resolve_manager_from_roster 進行 AI 音譯／諧音對照（例如 '安迪' -> 'Andy'）。
         若皆未命中則回傳 None。
         """
         name_clean = str(candidate_name or "").strip()
@@ -202,19 +190,7 @@ class IntentRouter:
             if r_name.lower() == name_lower:
                 return r_name
 
-        # 2. 常見中英音譯對照命中
-        for r_name in roster_names:
-            r_lower = r_name.lower()
-            r_tokens = [tok for tok in re.split(r"[\s_\-]+", r_lower) if tok]
-            for en_key, cn_aliases in self._COMMON_MANAGER_TRANSLITERATIONS.items():
-                if r_lower == en_key or en_key in r_tokens:
-                    if name_clean in cn_aliases or name_lower == en_key:
-                        return r_name
-                if any(alias in r_name for alias in cn_aliases):
-                    if name_lower == en_key or name_clean in cn_aliases:
-                        return r_name
-
-        # 3. 唯一子字串／簡稱命中（避免單一字元誤判，要求至少 2 個字元）
+        # 2. 唯一子字串／簡稱命中（避免單一字元誤判，要求至少 2 個字元）
         if len(name_clean) >= 2:
             substring_matches = [
                 r_name for r_name in roster_names
@@ -223,7 +199,7 @@ class IntentRouter:
             if len(substring_matches) == 1:
                 return substring_matches[0]
 
-        # 4. 退回檢查本地最新日數據（LocalUserStatsHandler）
+        # 3. 退回檢查本地最新日數據（LocalUserStatsHandler）
         try:
             from src.handlers.local_user_stats_handler import LocalUserStatsHandler
             user_handler = self.dispatcher.get_handler(LocalUserStatsHandler) if hasattr(self.dispatcher, "get_handler") else None
@@ -231,6 +207,12 @@ class IntentRouter:
                 return name_clean
         except Exception:
             pass
+
+        # 4. 委派 LLM 對照人員清冊進行音譯／諧音匹配（含快取）
+        if roster_names and hasattr(self, "llm_agent") and self.llm_agent is not None:
+            llm_matched = self.llm_agent.resolve_manager_from_roster(name_clean, roster_names=roster_names)
+            if llm_matched:
+                return llm_matched
 
         return None
 

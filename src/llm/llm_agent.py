@@ -15,8 +15,55 @@ class LLMAgent:
 
         self.system_prompt = SYSTEM_PROMPT
         self._intent_cache = TTLCache(maxsize=256, ttl=600)
+        self._roster_match_cache = TTLCache(maxsize=256, ttl=3600)
         self._team_mapping_cache = {}  # mapping_file -> (mtime, dict)
         self._commands_desc_cache = {} # id(dispatcher) -> (handler_count, str)
+
+    def resolve_manager_from_roster(self, candidate_name: str, roster_names: list[str] | None = None) -> str | None:
+        """
+        當第一階段產出的玩家名稱不在人員清冊 (team_mapping.json) 時，
+        透過 LLM 專注進行單選題對齊（支援任意中英音譯、諧音、簡稱對照），完全不依賴寫死字典。
+        """
+        candidate = str(candidate_name or "").strip()
+        if not candidate:
+            return None
+
+        if roster_names is None:
+            mapping = self._load_team_mapping()
+            roster_names = [str(v).strip() for v in mapping.values() if str(v or "").strip()]
+        else:
+            roster_names = [str(v).strip() for v in roster_names if str(v or "").strip()]
+
+        if not roster_names or not self.provider:
+            return None
+
+        cache_key = (candidate.lower(), tuple(roster_names))
+        if cache_key in self._roster_match_cache:
+            return self._roster_match_cache[cache_key]
+
+        roster_json = json.dumps(roster_names, ensure_ascii=False)
+        prompt = (
+            f"本聯盟註冊的官方玩家清冊為：{roster_json}\n"
+            f"使用者輸入的稱呼為：「{candidate}」\n\n"
+            "請判斷「" + candidate + "」是否對應清冊中的某一位聯賽玩家（例如：英文名字的中文音譯、中文名字的英文拼音、同音諧音字、或長隊名的局部簡稱）。\n"
+            "注意：如果該稱呼明顯是指現實中的 NBA/MLB 職業球員（如：老詹、咖哩、泳池、斑馬、SGA 等）且與清冊中的玩家無關，請務必判定為不匹配（matched_name 設為 null）。\n\n"
+            "請嚴格回傳 JSON 物件，包含以下欄位：\n"
+            "- 'matched_name': (string | null) 若匹配清冊中的某位玩家，必須一字不差回傳清冊中的官方字串；若無匹配則回傳 null。"
+        )
+        try:
+            res = self.provider.generate_json(prompt, temperature=0.0)
+            matched = res.get("matched_name") if isinstance(res, dict) else None
+            if isinstance(matched, str):
+                matched_clean = matched.strip()
+                for r_name in roster_names:
+                    if r_name.lower() == matched_clean.lower():
+                        self._roster_match_cache[cache_key] = r_name
+                        return r_name
+            self._roster_match_cache[cache_key] = None
+            return None
+        except Exception as e:
+            logging.error(f"[LLM] 清冊玩家名稱對齊失敗 ('{candidate}'): {e}")
+            return None
 
     def analyze_intent(self, text: str, commands_desc: str = None, players_list: str = None, temporal_context: str = None, dispatcher = None) -> dict:
         if not self.provider:
