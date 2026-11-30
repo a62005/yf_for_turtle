@@ -971,7 +971,8 @@ def test_normalize_routed_command_llm_roster_matching():
         assert router._normalize_routed_command("#積分 李多慧") == "#積分 李多慧附屬籃球隊"
         mock_llm_resolve.assert_not_called()
 
-        # 4. 不在聯賽清冊內的 NBA 球員綽號（LLM 也判定非盟友回傳 None）被誤轉為 #玩家 時，自動改派為 #球員
+        # 4. 不在聯賽清冊內的名稱（如「安溝」僅首字同音但尾音完全不同、或 NBA 球員綽號「泳池」，LLM 皆回傳 None）被轉為 #玩家 時，自動改派為 #球員
+        assert router._normalize_routed_command("#玩家 安溝") == "#球員 安溝"
         assert router._normalize_routed_command("#玩家 泳池") == "#球員 泳池"
 
 
