@@ -917,3 +917,52 @@ def test_whitelist_handler_and_intent_router_cleanup():
     dispatcher.register(handler)
     assert "#新增白名單成員" not in dispatcher.get_all_instruction_descs()
 
+
+def test_normalize_routed_command_transliteration_and_roster_matching():
+    from src.handlers.dispatcher import CommandDispatcher
+    from src.handlers.intent_router import IntentRouter
+
+    dispatcher = CommandDispatcher()
+    router = IntentRouter(dispatcher)
+
+    mock_roster = {
+        "1": "韋哥",
+        "2": "Andy",
+        "3": "Serjinler",
+        "4": "Jason",
+        "5": "陳威",
+        "6": "胡哲",
+        "7": "Covi",
+        "8": "李多慧附屬籃球隊",
+    }
+
+    with patch.object(router, "_load_team_mapping", return_value=mock_roster):
+        # 1. 中文音譯自動校準為清冊官方英文名稱 (#積分 / #對戰 / #比分 / #玩家 / #傷兵)
+        assert router._normalize_routed_command("#積分 安迪") == "#積分 Andy"
+        assert router._normalize_routed_command("#對戰 安迪") == "#對戰 Andy"
+        assert router._normalize_routed_command("#比分 傑森 W2") == "#比分 Jason W2"
+        assert router._normalize_routed_command("#上週對戰 安迪") == "#上週對戰 Andy"
+        assert router._normalize_routed_command("#玩家 安迪 昨天") == "#玩家 Andy 昨天"
+        assert router._normalize_routed_command("#傷兵 安迪") == "#傷兵 Andy"
+        assert router._normalize_routed_command("#積分 摳比") == "#積分 Covi"
+
+        # 2. 大小寫不一致自動校準為清冊標準名稱
+        assert router._normalize_routed_command("#積分 andy") == "#積分 Andy"
+        assert router._normalize_routed_command("#對戰 covi") == "#對戰 Covi"
+
+        # 3. 唯一長隊名簡稱自動校準為清冊完整名稱
+        assert router._normalize_routed_command("#對戰 李多慧") == "#對戰 李多慧附屬籃球隊"
+        assert router._normalize_routed_command("#積分 李多慧") == "#積分 李多慧附屬籃球隊"
+
+        # 4. 不在聯賽清冊內的 NBA 球員綽號被誤轉為 #玩家 時，自動改派為 #球員
+        assert router._normalize_routed_command("#玩家 泳池") == "#球員 泳池"
+
+
+def test_intent_router_prompt_guards_against_subjective_chitchat_and_enforces_roster():
+    from src.llm.prompts.intent_router_prompt import SYSTEM_PROMPT
+
+    assert "covi這季還有機會嗎？" in SYSTEM_PROMPT
+    assert "安迪積分" in SYSTEM_PROMPT
+    assert "#積分 Andy" in SYSTEM_PROMPT
+
+
