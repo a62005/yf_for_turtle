@@ -257,18 +257,18 @@ class IntentRouter:
             if not suffix:
                 break
 
-            # 先嘗試將整個 suffix 直接當作玩家名稱校準（當無後置時間詞時）
-            direct_canonical = self._resolve_canonical_league_manager(suffix)
-            if direct_canonical:
-                if direct_canonical != suffix:
-                    logging.info(
-                        f"[IntentRouter] 將 '{cmd}' 中的玩家名稱 '{suffix}' 校準為清冊名稱 '{direct_canonical}'"
-                    )
-                prefix_part = f"{prefix}" if prefix else ""
-                return f"#{prefix_part}{target_cmd} {direct_canonical}"
-
-            # 若 suffix 含有時間詞（例如 '安迪 W2' 或 '安迪 昨天'），分離時間詞後校準玩家名稱
+            # 若 suffix 含有時間詞（例如 '安迪 W2' 或 '安迪 昨天'），先分離時間詞，僅當無任何後置時間詞時才直接將整個 suffix 視為玩家名稱
             s_specs, s_rem, s_invalid = parser._extract_temporal_tokens(suffix)
+            if not s_invalid and not s_specs:
+                direct_canonical = self._resolve_canonical_league_manager(suffix)
+                if direct_canonical:
+                    if direct_canonical != suffix:
+                        logging.info(
+                            f"[IntentRouter] 將 '{cmd}' 中的玩家名稱 '{suffix}' 校準為清冊名稱 '{direct_canonical}'"
+                        )
+                    prefix_part = f"{prefix}" if prefix else ""
+                    return f"#{prefix_part}{target_cmd} {direct_canonical}"
+
             if not s_invalid and s_rem:
                 canonical = self._resolve_canonical_league_manager(s_rem)
                 if canonical:
