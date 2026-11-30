@@ -336,11 +336,135 @@ class WebAgentFetcher:
             logging.info(f"[WEB_AGENT] 已透過 AI Agent 自動更新聯盟 {lid} 的 team_mapping.json (共 {len(teams)} 隊)")
         return teams
 
+    @staticmethod
+    def _sync_league_metadata_from_web_schedule(
+        league_id: str,
+        smart_week_info: dict,
+        target_date: str = None,
+    ) -> dict:
+        """
+        將從 Yahoo Matchup 網頁擷取到的週次與日期區間同步寫入該聯盟的 metadata.json：
+        1. 若 smart_week_info 包含全季 week_schedule (例如 {"1": ["2026-10-20", ...], "7": ["2026-11-30", ..., "2026-12-13"]})，
+           自動重建當季完整的 start_date, end_date, end_week, week_dates 與 date_to_week（徹底解決舊賽季過期 metadata 與雙週賽程如 NBA Cup W7 / 明星賽 W17）。
+        2. 若僅包含單週 (currWeek + dates)，亦會增量寫入並更新 date_to_week，確保當週 7 天或 14 天皆有精確對應。
+        """
+        from src.utils.cache_utils import load_league_metadata, save_league_metadata
+
+        if not league_id or not isinstance(smart_week_info, dict):
+            return {}
+
+        meta = load_league_metadata(league_id) or {}
+        if not isinstance(meta, dict):
+            meta = {}
+
+        week_schedule = smart_week_info.get("week_schedule")
+        curr_week = smart_week_info.get("currWeek")
+        curr_dates = smart_week_info.get("dates") or []
+
+        # 組裝已知的 {week_str: sorted_dates_list}
+        schedule_map: dict[str, list[str]] = {}
+        if isinstance(week_schedule, dict):
+            for w_k, d_list in week_schedule.items():
+                if isinstance(d_list, list) and d_list:
+                    valid_ds = sorted({str(d).strip() for d in d_list if str(d).strip()})
+                    if valid_ds:
+                        schedule_map[str(int(w_k))] = valid_ds
+
+        if curr_week and isinstance(curr_dates, list) and curr_dates:
+            w_str = str(int(curr_week))
+            valid_curr = sorted({str(d).strip() for d in curr_dates if str(d).strip()})
+            if valid_curr and w_str not in schedule_map:
+                schedule_map[w_str] = valid_curr
+
+        if not schedule_map:
+            return meta
+
+        # 檢查現有 metadata.json 是否為過期的舊賽季資料
+        all_new_dates = sorted({d for ds in schedule_map.values() for d in ds})
+        if not all_new_dates:
+            return meta
+
+        min_new_date = all_new_dates[0]
+        max_new_date = all_new_dates[-1]
+        old_end_date = str(meta.get("end_date") or "")
+        is_old_season = bool(old_end_date and min_new_date > old_end_date)
+
+        if is_old_season:
+            week_dates = {}
+            date_to_week = {}
+        else:
+            week_dates = dict(meta.get("week_dates") or {})
+            date_to_week = dict(meta.get("date_to_week") or {})
+
+        for w_str in sorted(schedule_map.keys(), key=lambda x: int(x)):
+            ds = schedule_map[w_str]
+            w_int = int(w_str)
+            week_dates[w_str] = ds[-1]
+            for d in ds:
+                date_to_week[d] = w_int
+
+        meta["league_id"] = league_id
+        sport, _ = parse_league_id(league_id)
+        meta["sport"] = sport
+
+        if smart_week_info.get("league_name"):
+            meta["name"] = str(smart_week_info["league_name"]).strip()
+        elif "name" not in meta:
+            meta["name"] = league_id
+
+        # 若取得了第 1 週或舊賽季已過期，更新 start_date / season / end_date / end_week
+        if "1" in schedule_map:
+            start_d = schedule_map["1"][0]
+            meta["start_date"] = start_d
+            meta["season"] = start_d[:4]
+        elif is_old_season or not meta.get("start_date"):
+            if date_to_week:
+                earliest_d = min(date_to_week.keys())
+                if "1" in week_dates or is_old_season:
+                    meta.setdefault("start_date", earliest_d)
+                    meta["season"] = earliest_d[:4]
+
+        if len(schedule_map) >= 15:
+            if week_dates:
+                max_w = max(int(k) for k in week_dates.keys() if str(k).isdigit())
+                meta["end_week"] = max_w
+                if str(max_w) in week_dates:
+                    meta["end_date"] = week_dates[str(max_w)]
+        elif is_old_season:
+            # 若僅增量擷取到部分週次 (如 W1~W7)，清除過期的舊季 end_date / end_week，避免把當季進行中週次誤設為季末結束日
+            meta["end_date"] = None
+            meta["end_week"] = None
+
+        meta["week_dates"] = dict(sorted(week_dates.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 999))
+        meta["date_to_week"] = dict(sorted(date_to_week.items(), key=lambda kv: kv[0]))
+
+        try:
+            save_league_metadata(meta, league_id)
+            logging.info(
+                f"[WEB_AGENT] 已同步聯盟 {league_id} 賽季週次表至 metadata.json "
+                f"(涵蓋 {len(meta['week_dates'])} 週, {len(meta['date_to_week'])} 天)"
+            )
+        except Exception as e:
+            logging.warning(f"[WEB_AGENT] 寫入 metadata.json 失敗: {e}")
+
+        return meta
+
     def _scrape_league_pages(self, league_id: str, target_date: str) -> dict:
         """透過已登入的 Playwright 瀏覽器開啟聯盟頁面，驗證權限後擷取當週對戰表與各隊當日數據表格內容。"""
+        from src.utils.cache_utils import load_league_metadata
+
         sport, raw_id, base_url = build_league_url(league_id)
         sport_slug = "b1" if sport == "mlb" else "nba"
         state_path = get_league_storage_state_path(league_id)
+
+        existing_meta = load_league_metadata(league_id) or {}
+        existing_d2w = existing_meta.get("date_to_week") or {}
+        existing_end = str(existing_meta.get("end_date") or "")
+        need_full_season_sync = bool(
+            not existing_d2w
+            or (existing_end and target_date > existing_end)
+            or (target_date not in existing_d2w)
+        )
 
         logging.info(f"[WEB_AGENT] 啟動瀏覽器前往聯盟首頁: {base_url} (日期: {target_date})")
         with sync_playwright() as p:
@@ -373,8 +497,12 @@ class WebAgentFetcher:
                     )
 
                 # 智慧週數定位：從 Yahoo Matchup 官方日期導覽直接判定目標日期所屬週數
-                # 徹底防禦明星賽週 (All-Star Week 跨兩週 14 天) 或長短週合併造成的日曆除法偏差
-                smart_week_info = page.evaluate("""async (baseUrl) => {
+                # 當本地 metadata.json 尚未有當季完整 date_to_week 時，自動並行抓取全季各週日期區間並回寫 metadata.json
+                # 徹底防禦 NBA Cup 雙週 (如 Week 7 跨 14 天) 與明星賽週 (All-Star Week 跨 14 天) 造成的日曆除法偏差
+                eval_arg = base_url if not need_full_season_sync else {"baseUrl": base_url, "syncFullSeason": True}
+                smart_week_info = page.evaluate("""async (arg) => {
+                    const baseUrl = (typeof arg === 'string') ? arg : arg.baseUrl;
+                    const syncFullSeason = (typeof arg === 'object' && arg && arg.syncFullSeason) ? true : false;
                     let navDoc = document;
                     try {
                         const mResp = await fetch(`${baseUrl}/matchup`, { credentials: 'include' });
@@ -385,34 +513,85 @@ class WebAgentFetcher:
                         }
                     } catch (e) {}
 
-                    const text = navDoc.body.innerText;
+                    const text = navDoc.body ? navDoc.body.innerText : '';
                     const wm = text.match(/Week\\s*(\\d+)/i);
                     const currWeek = wm ? parseInt(wm[1], 10) : 1;
 
-                    const dates = [];
-                    for (const a of Array.from(navDoc.querySelectorAll('a[href*="date="]'))) {
-                        try {
-                            const u = new URL(a.href, window.location.origin);
-                            const d = u.searchParams.get('date');
-                            if (d && /^\\d{4}-\\d{2}-\\d{2}$/.test(d)) {
-                                dates.push(d);
-                            }
-                        } catch (e) {}
-                    }
-                    const uniqueDates = Array.from(new Set(dates)).sort();
+                    const extractDates = (doc) => {
+                        const ds = [];
+                        for (const a of Array.from(doc.querySelectorAll('a[href*="date="]'))) {
+                            try {
+                                const u = new URL(a.href, window.location.origin);
+                                const d = u.searchParams.get('date');
+                                if (d && /^\\d{4}-\\d{2}-\\d{2}$/.test(d)) {
+                                    ds.push(d);
+                                }
+                            } catch (e) {}
+                        }
+                        return Array.from(new Set(ds)).sort();
+                    };
+
+                    const uniqueDates = extractDates(navDoc);
 
                     let prevWeek = null;
                     let nextWeek = null;
+                    const allWeekNums = [currWeek];
                     for (const a of Array.from(navDoc.querySelectorAll('a[href*="week="]'))) {
                         try {
                             const u = new URL(a.href, window.location.origin);
                             const w = parseInt(u.searchParams.get('week'), 10);
-                            if (w < currWeek) prevWeek = w;
-                            if (w > currWeek && nextWeek === null) nextWeek = w;
+                            if (!isNaN(w) && w >= 1 && w <= 30) {
+                                allWeekNums.push(w);
+                                if (w < currWeek) prevWeek = w;
+                                if (w > currWeek && nextWeek === null) nextWeek = w;
+                            }
                         } catch (e) {}
                     }
-                    return { currWeek, dates: uniqueDates, prevWeek, nextWeek };
-                }""", base_url)
+                    for (const opt of Array.from(navDoc.querySelectorAll('option[value*="week="], select option'))) {
+                        const m = (opt.value || opt.innerText || '').match(/week[=\\s]*(\\d+)/i);
+                        if (m) {
+                            const w = parseInt(m[1], 10);
+                            if (!isNaN(w) && w >= 1 && w <= 30) allWeekNums.push(w);
+                        }
+                    }
+
+                    const weekSchedule = {};
+                    if (uniqueDates.length > 0) {
+                        weekSchedule[String(currWeek)] = uniqueDates;
+                    }
+
+                    if (syncFullSeason && allWeekNums.length > 1) {
+                        const maxWeek = Math.max(...allWeekNums);
+                        const weeksToFetch = [];
+                        for (let w = 1; w <= maxWeek; w++) {
+                            if (w !== currWeek) weeksToFetch.push(w);
+                        }
+                        await Promise.all(weeksToFetch.map(async (w) => {
+                            try {
+                                const r = await fetch(`${baseUrl}/matchup?week=${w}&mid1=1&mid2=2`, { credentials: 'include' });
+                                if (!r.ok) return;
+                                const html = await r.text();
+                                const doc = new DOMParser().parseFromString(html, 'text/html');
+                                const wDates = extractDates(doc);
+                                if (wDates.length > 0) {
+                                    weekSchedule[String(w)] = wDates;
+                                }
+                            } catch (e) {}
+                        }));
+                    }
+
+                    return { currWeek, dates: uniqueDates, prevWeek, nextWeek, week_schedule: weekSchedule };
+                }""", eval_arg)
+
+                if not isinstance(smart_week_info, dict):
+                    smart_week_info = {}
+
+                synced_meta = self._sync_league_metadata_from_web_schedule(
+                    league_id=league_id,
+                    smart_week_info=smart_week_info,
+                    target_date=target_date,
+                )
+                synced_d2w = (synced_meta or {}).get("date_to_week") or existing_d2w
 
                 curr_week_val = smart_week_info.get("currWeek") or 1
                 week_dates = smart_week_info.get("dates") or []
@@ -422,6 +601,9 @@ class WebAgentFetcher:
                 if week_dates and target_date in week_dates:
                     target_week = curr_week_val
                     logging.info(f"[WEB_AGENT] 目標日期 {target_date} 命中當前 Matchup 日期列表，判定為 Week {target_week}")
+                elif target_date in synced_d2w:
+                    target_week = int(synced_d2w[target_date])
+                    logging.info(f"[WEB_AGENT] 目標日期 {target_date} 命中當季週次對應表 (date_to_week)，判定為 Week {target_week}")
                 elif week_dates and target_date < week_dates[0]:
                     target_week = prev_week_val
                     logging.info(f"[WEB_AGENT] 目標日期 {target_date} 早於當前週起始 ({week_dates[0]})，依 Yahoo 導航判定為上一週 Week {target_week}")

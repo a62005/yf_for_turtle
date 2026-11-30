@@ -1230,6 +1230,134 @@ def test_repository_get_settled_standings_and_backfill_historical_standings(tmp_
         assert w2_reloaded["standings"][0]["name"] == "新暱稱韋哥"
 
 
+def test_sync_league_metadata_from_web_schedule_and_multi_week_resolution(tmp_path):
+    from datetime import datetime
+    import pytz
+    from src.repositories.local_league_data_repository import LocalLeagueDataRepository
+    from src.services.command_temporal_parser import TemporalSpec
+
+    league_id = "nba.l.49432"
+    league_dir = tmp_path / "league" / "nba" / "49432"
+    league_dir.mkdir(parents=True)
+
+    # 先寫入一份過期的 2025 舊賽季 metadata.json (當時 W7 僅 7 天)
+    stale_meta = {
+        "league_id": league_id,
+        "name": "Stinky Turtle League",
+        "season": "2025",
+        "start_date": "2025-10-21",
+        "end_date": "2026-04-05",
+        "end_week": 23,
+        "week_dates": {"6": "2025-11-30", "7": "2025-12-07"},
+        "date_to_week": {"2025-12-01": 7, "2025-12-08": 8},
+        "stat_categories": [{"stat_id": "12", "display_name": "PTS", "sort_order": 1}],
+    }
+    (league_dir / "metadata.json").write_text(json.dumps(stale_meta, ensure_ascii=False), encoding="utf-8")
+
+    # 模擬從 Yahoo Matchup 網頁擷取到 2026-27 當季賽程（其中 Week 7 為 2026-11-30 ~ 2026-12-13 共 14 天兩週比賽）
+    w6_dates = [f"2026-11-{d:02d}" for d in range(23, 30)]
+    w7_dates = ["2026-11-30"] + [f"2026-12-{d:02d}" for d in range(1, 14)]
+    w8_dates = [f"2026-12-{d:02d}" for d in range(14, 21)]
+    smart_week_info = {
+        "currWeek": 7,
+        "dates": w7_dates,
+        "prevWeek": 6,
+        "nextWeek": 8,
+        "week_schedule": {
+            "1": ["2026-10-20", "2026-10-21", "2026-10-22", "2026-10-23", "2026-10-24", "2026-10-25"],
+            "6": w6_dates,
+            "7": w7_dates,
+            "8": w8_dates,
+        },
+    }
+
+    with patch("src.utils.path_utils.DATA_DIR", str(tmp_path)):
+        synced_meta = WebAgentFetcher._sync_league_metadata_from_web_schedule(
+            league_id=league_id,
+            smart_week_info=smart_week_info,
+            target_date="2026-11-30",
+        )
+
+        assert synced_meta["season"] == "2026"
+        assert synced_meta["start_date"] == "2026-10-20"
+        assert synced_meta["week_dates"]["6"] == "2026-11-29"
+        assert synced_meta["week_dates"]["7"] == "2026-12-13"
+        assert synced_meta["week_dates"]["8"] == "2026-12-20"
+        # 保留原有的 stat_categories
+        assert synced_meta["stat_categories"] == [{"stat_id": "12", "display_name": "PTS", "sort_order": 1}]
+
+        # 驗證 Week 7 的第一週 (美西 11/30 ~ 12/06) 與第二週 (美西 12/07 ~ 12/13) 在 date_to_week 皆為 Week 7
+        for d_str in w7_dates:
+            assert synced_meta["date_to_week"][d_str] == 7
+        for d_str in w8_dates:
+            assert synced_meta["date_to_week"][d_str] == 8
+
+        repo = LocalLeagueDataRepository()
+        tw_tz = pytz.timezone("Asia/Taipei")
+        # 模擬台灣時間 2026-12-10 15:00 (對應美西 2026-12-09，處於兩週比賽 Week 7 的第二週)
+        now_tw_w7_part2 = datetime(2026, 12, 10, 15, 0, tzinfo=tw_tz)
+
+        start_y, end_y, end_w, is_stale = repo.get_current_season_bounds(
+            league_id, {}, synced_meta, now_tw_w7_part2
+        )
+        assert is_stale is False
+        assert start_y == "2026-10-20"
+
+        # 即使 payload=None，在台灣 12/10 (美西 12/09) 查詢時，也必須正確判定為 Week 7 而非被 // 7 誤判成 Week 8
+        resolved_w = repo.resolve_week_for_yahoo_date(
+            yahoo_date_str="2026-12-09",
+            payload=None,
+            season_start_yahoo=start_y,
+            end_week=end_w,
+            meta=synced_meta,
+            is_stale_meta=is_stale,
+            league_id=league_id,
+        )
+        assert resolved_w == 7
+
+        # 模擬在台灣 12/10 (Week 7 第二週) 查詢「#上週對戰」或「#上週戰績」，上週必須是 Week 6 (而非 Week 7)
+        weekly_dir = league_dir / "weekly"
+        weekly_dir.mkdir(parents=True)
+        w6_payload = {
+            "league_id": league_id,
+            "date": "2026-11-29",
+            "week": 6,
+            "team_stats": [{"team_id": "1", "name": "韋哥", "stats": {"PTS": 500}}],
+        }
+        w7_payload = {
+            "league_id": league_id,
+            "date": "2026-12-08",
+            "week": 7,
+            "team_stats": [{"team_id": "1", "name": "韋哥", "stats": {"PTS": 800}}],
+        }
+        (weekly_dir / "date_2026-11-29_weekly.json").write_text(json.dumps(w6_payload), encoding="utf-8")
+        (weekly_dir / "date_2026-12-08_weekly.json").write_text(json.dumps(w7_payload), encoding="utf-8")
+
+        q_data, q_week, q_miss = repo.load_weekly_data_for_query(
+            league_id=league_id,
+            config={},
+            now_tw=now_tw_w7_part2,
+            week_mode="last_week",
+            meta=synced_meta,
+        )
+        assert q_miss is False
+        assert q_week == 6
+        assert q_data["date"] == "2026-11-29"
+
+        # 驗證當 metadata 缺失時，resolve_week_for_yahoo_date(payload=None) 也能直接從本地 date_2026-12-08_weekly.json 讀出 week=7
+        fallback_w = repo.resolve_week_for_yahoo_date(
+            yahoo_date_str="2026-12-08",
+            payload=None,
+            season_start_yahoo="2026-10-19",
+            end_week=23,
+            meta={},
+            is_stale_meta=True,
+            league_id=league_id,
+        )
+        assert fallback_w == 7
+
+
+
 
 
 

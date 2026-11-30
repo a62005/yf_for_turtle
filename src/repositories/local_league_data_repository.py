@@ -200,6 +200,63 @@ class LocalLeagueDataRepository:
 
         return True
 
+    @staticmethod
+    def _lookup_week_from_meta(yahoo_date_str: str, meta: dict | None, is_stale_meta: bool = False) -> int | None:
+        if is_stale_meta or not isinstance(meta, dict) or not yahoo_date_str:
+            return None
+
+        date_to_week = meta.get("date_to_week") or {}
+        if yahoo_date_str in date_to_week:
+            try:
+                return int(date_to_week[yahoo_date_str])
+            except (ValueError, TypeError):
+                pass
+        try:
+            tw_d = _yahoo_date_to_tw_date(yahoo_date_str)
+            if tw_d in date_to_week:
+                return int(date_to_week[tw_d])
+        except Exception:
+            pass
+
+        week_dates = meta.get("week_dates") or {}
+        if isinstance(week_dates, dict) and week_dates:
+            start_d = str(meta.get("start_date") or "")
+            if not start_d or yahoo_date_str >= start_d:
+                sorted_weeks = sorted(
+                    ((int(k), str(v)) for k, v in week_dates.items() if str(k).isdigit() and v),
+                    key=lambda x: x[0],
+                )
+                for w_num, w_end_str in sorted_weeks:
+                    if yahoo_date_str <= w_end_str:
+                        return w_num
+        return None
+
+    @staticmethod
+    def _lookup_week_from_local_files(league_id: str | None, yahoo_date_str: str) -> int | None:
+        if not league_id or not yahoo_date_str:
+            return None
+        try:
+            weekly_dir = get_league_weekly_dir(league_id)
+            daily_dir = get_league_daily_dir(league_id)
+            candidates = [
+                os.path.join(weekly_dir, f"date_{yahoo_date_str}_weekly.json"),
+                os.path.join(weekly_dir, f"{yahoo_date_str}_weekly.json"),
+                os.path.join(daily_dir, f"date_{yahoo_date_str}.json"),
+                os.path.join(daily_dir, f"{yahoo_date_str}.json"),
+            ]
+            for fpath in candidates:
+                if os.path.exists(fpath):
+                    try:
+                        with open(fpath, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        if isinstance(data, dict) and data.get("week") is not None:
+                            return int(data["week"])
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        return None
+
     def resolve_week_for_yahoo_date(
         self,
         yahoo_date_str: str,
@@ -208,6 +265,7 @@ class LocalLeagueDataRepository:
         end_week: int | None,
         meta: dict | None,
         is_stale_meta: bool,
+        league_id: str | None = None,
     ) -> int | None:
         if isinstance(payload, dict) and payload.get("week") is not None:
             try:
@@ -215,19 +273,16 @@ class LocalLeagueDataRepository:
             except (ValueError, TypeError):
                 pass
 
-        if not is_stale_meta and isinstance(meta, dict):
-            date_to_week = meta.get("date_to_week") or {}
-            if yahoo_date_str in date_to_week:
-                try:
-                    return int(date_to_week[yahoo_date_str])
-                except (ValueError, TypeError):
-                    pass
-            try:
-                tw_d = _yahoo_date_to_tw_date(yahoo_date_str)
-                if tw_d in date_to_week:
-                    return int(date_to_week[tw_d])
-            except Exception:
-                pass
+        meta_week = self._lookup_week_from_meta(yahoo_date_str, meta, is_stale_meta=is_stale_meta)
+        if meta_week is not None:
+            return meta_week
+
+        lid = league_id or (payload.get("league_id") if isinstance(payload, dict) else None) or (
+            meta.get("league_id") if isinstance(meta, dict) else None
+        )
+        local_file_week = self._lookup_week_from_local_files(lid, yahoo_date_str)
+        if local_file_week is not None:
+            return local_file_week
 
         if season_start_yahoo and yahoo_date_str:
             try:
@@ -322,6 +377,7 @@ class LocalLeagueDataRepository:
                 end_week=end_week,
                 meta=meta,
                 is_stale_meta=is_stale_meta,
+                league_id=league_id,
             )
             entries.append({
                 "tw_date": tw_d,
@@ -429,12 +485,13 @@ class LocalLeagueDataRepository:
             meta = meta or {}
 
         data_date = (weekly_data or {}).get("date")
-        date_to_week = meta.get("date_to_week") or {}
-        if data_date and data_date in date_to_week:
-            try:
-                return int(date_to_week[data_date])
-            except (ValueError, TypeError):
-                pass
+        if data_date:
+            meta_w = self._lookup_week_from_meta(data_date, meta, is_stale_meta=False)
+            if meta_w is not None:
+                return meta_w
+            local_w = self._lookup_week_from_local_files(league_id, data_date)
+            if local_w is not None:
+                return local_w
 
         start_date = meta.get("start_date") or config.get("SEASON_START_DATE")
         end_date = meta.get("end_date")
@@ -636,6 +693,7 @@ class LocalLeagueDataRepository:
                 end_week=end_week,
                 meta=meta,
                 is_stale_meta=is_stale_meta,
+                league_id=league_id,
             )
             if w is not None:
                 weekly_entries.append(WeeklyFileEntry(yahoo_date=y_date, week=int(w), payload=data))
@@ -651,6 +709,7 @@ class LocalLeagueDataRepository:
             end_week=end_week,
             meta=meta,
             is_stale_meta=is_stale_meta,
+            league_id=league_id,
         )
         if current_week is None:
             current_week = max(e.week for e in weekly_entries)
@@ -810,6 +869,7 @@ class LocalLeagueDataRepository:
                 end_week=end_week,
                 meta=meta,
                 is_stale_meta=is_stale_meta,
+                league_id=league_id,
             )
             return target_date, w
 
@@ -839,6 +899,7 @@ class LocalLeagueDataRepository:
                     end_week=end_week,
                     meta=meta,
                     is_stale_meta=is_stale_meta,
+                    league_id=league_id,
                 )
                 if current_week is None:
                     weeks_avail = [e["week"] for e in entries if e.get("week") is not None]
@@ -1042,12 +1103,13 @@ class LocalLeagueDataRepository:
         else:
             meta = meta or {}
 
-        date_to_week = meta.get("date_to_week") or {}
-        if date_str and date_str in date_to_week:
-            try:
-                return int(date_to_week[date_str])
-            except (ValueError, TypeError):
-                pass
+        if date_str:
+            meta_w = self._lookup_week_from_meta(date_str, meta, is_stale_meta=False)
+            if meta_w is not None:
+                return meta_w
+            local_w = self._lookup_week_from_local_files(league_id, date_str)
+            if local_w is not None:
+                return local_w
 
         start_date = meta.get("start_date") or config.get("SEASON_START_DATE")
         end_date = meta.get("end_date")
@@ -1310,6 +1372,7 @@ class LocalLeagueDataRepository:
                         end_week=end_week,
                         meta=meta,
                         is_stale_meta=is_stale_meta,
+                        league_id=league_id,
                     )
                 if resolved_w:
                     w_fpath = os.path.join(weekly_dir, f"week_{resolved_w}.json")
@@ -1950,6 +2013,7 @@ class LocalLeagueDataRepository:
                 end_week=end_week,
                 meta=meta_obj,
                 is_stale_meta=is_stale_meta,
+                league_id=league_id,
             )
         if current_week is None:
             return None, None, False, None, True
