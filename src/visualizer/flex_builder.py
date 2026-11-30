@@ -81,7 +81,7 @@ def get_status_color(status: str) -> str:
     """Get hex color code for player injury status.
 
     Args:
-        status: Status code (e.g. "O", "DTD", "GTD").
+        status: Status code (e.g. "O", "DTD", "GTD", "Q", "D", "P").
 
     Returns:
         str: Hex color code.
@@ -89,13 +89,13 @@ def get_status_color(status: str) -> str:
     if not status:
         return "#7F8C8D"
     status_upper = status.upper().strip()
-    if status_upper in ("O", "INJ", "OUT"):
+    if status_upper in ("O", "INJ", "OUT", "IL", "IL+", "DL", "DL+"):
         return "#922B21"
-    elif status_upper in ("DOUBTFUL", "DOU"):
+    elif status_upper in ("DOUBTFUL", "DOU", "D"):
         return "#D35400"
-    elif status_upper in ("QUESTIONABLE", "QUE", "DTD"):
+    elif status_upper in ("QUESTIONABLE", "QUE", "DTD", "Q"):
         return "#E67E22"
-    elif status_upper in ("PROBABLE", "PRO", "GTD"):
+    elif status_upper in ("PROBABLE", "PRO", "GTD", "P"):
         return "#F1C40F"
     else:
         return "#7F8C8D"
