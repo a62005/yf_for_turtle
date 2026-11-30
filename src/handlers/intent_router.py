@@ -164,43 +164,130 @@ class IntentRouter:
         cleaned = re.sub(r'(?i)@(?:bot|linebot|stinkyturtle)\s*', '', cleaned).strip()
         return cleaned
 
-    def _is_known_league_manager(self, candidate_name: str) -> bool:
-        """檢查名稱是否為本聯盟已註冊的聯賽玩家（比對 team_mapping.json 與本地最新日數據）。"""
+    def _resolve_canonical_league_manager(self, candidate_name: str) -> str | None:
+        """
+        根據聯賽人員清冊 (team_mapping.json) 解析並校準玩家名稱（完全不依賴寫死字典）：
+        1. 精確命中（不分大小寫） -> 回傳清冊標準名稱（例如 'andy' -> 'Andy'）。
+        2. 唯一子字串／簡稱命中（例如 '李多慧' -> 清冊中的 '李多慧附屬籃球隊'），僅在唯一匹配單一玩家時生效。
+        3. 本地最新日數據命中 -> 回傳原名稱。
+        4. 若未命中字面清冊，委派 LLMAgent.resolve_manager_from_roster 進行 AI 音譯／諧音對照（例如 '安迪' -> 'Andy'）。
+        若皆未命中則回傳 None。
+        """
         name_clean = str(candidate_name or "").strip()
         if not name_clean:
-            return False
+            return None
         name_lower = name_clean.lower()
 
         mapping = self._load_team_mapping()
+        roster_names: list[str] = []
         for val in mapping.values():
-            if str(val).strip().lower() == name_lower:
-                return True
+            v_str = str(val or "").strip()
+            if v_str and v_str not in roster_names:
+                roster_names.append(v_str)
 
+        # 1. 精確命中（不分大小寫）
+        for r_name in roster_names:
+            if r_name.lower() == name_lower:
+                return r_name
+
+        # 2. 唯一子字串／簡稱命中（避免單一字元誤判，要求至少 2 個字元）
+        if len(name_clean) >= 2:
+            substring_matches = [
+                r_name for r_name in roster_names
+                if name_lower in r_name.lower() or (len(r_name) >= 2 and r_name.lower() in name_lower)
+            ]
+            if len(substring_matches) == 1:
+                return substring_matches[0]
+
+        # 3. 退回檢查本地最新日數據（LocalUserStatsHandler）
         try:
             from src.handlers.local_user_stats_handler import LocalUserStatsHandler
             user_handler = self.dispatcher.get_handler(LocalUserStatsHandler) if hasattr(self.dispatcher, "get_handler") else None
             if user_handler is not None and user_handler.can_handle(f"#玩家 {name_clean}"):
-                return True
+                return name_clean
         except Exception:
             pass
-        return False
+
+        # 4. 委派 LLM 對照人員清冊進行音譯／諧音匹配（含快取）
+        if roster_names and hasattr(self, "llm_agent") and self.llm_agent is not None:
+            llm_matched = self.llm_agent.resolve_manager_from_roster(name_clean, roster_names=roster_names)
+            if llm_matched:
+                return llm_matched
+
+        return None
+
+    def _is_known_league_manager(self, candidate_name: str) -> bool:
+        """檢查名稱是否為本聯盟已註冊的聯賽玩家（比對 team_mapping.json 與本地最新日數據）。"""
+        return self._resolve_canonical_league_manager(candidate_name) is not None
 
     def _normalize_routed_command(self, command_text: str) -> str:
         """
-        防呆校驗：
-        1. 若 LLM 轉出 '#玩家 <名稱>'（或 '#對戰 <名稱>'），但 <名稱> 根本不在聯賽玩家名單內（例如使用者輸入『泳池』想查 NBA 球員 Jordan Poole），
+        防呆校驗與人員清冊名稱正規化：
+        1. 針對 '#積分'、'#對戰'、'#比分'、'#玩家'、'#傷兵' 指令中的目標玩家名稱，優先對照 team_mapping.json 人員清冊進行音譯／簡稱／大小寫正規化
+           （例如 LLM 轉出 '#積分 安迪'，自動校準為清冊中的 '#積分 Andy'）。
+        2. 若 LLM 轉出 '#玩家 <名稱>'，且 <名稱> 經清冊與音譯校準後仍不在聯賽玩家名單內（例如使用者輸入『泳池』想查 NBA 球員 Jordan Poole），
            自動將指令轉為 '#球員 <名稱>' 交由 LivePlayerHandler 解析，避免因找不到聯賽玩家而靜默。
-        2. 若 <名稱> 確實存在於聯賽玩家名單內（即使與 NBA 球員撞名，如『喇叭』），則維持以聯賽玩家為主（'#玩家 <名稱>'）。
+        3. 若 <名稱> 確實存在於聯賽玩家名單內（即使與 NBA 球員撞名，如『喇叭』），則維持以聯賽玩家為主（'#玩家 <名稱>'）。
         """
         cmd = str(command_text or "").strip()
-        m_user = re.match(r"^#玩家\s+(.+)$", cmd)
-        if m_user:
-            target_name = m_user.group(1).strip()
-            if target_name and not self._is_known_league_manager(target_name):
-                logging.info(
-                    f"[IntentRouter] '{target_name}' 不在聯賽玩家名單內，自動將 '{cmd}' 改派為 '#球員 {target_name}'"
-                )
-                return f"#球員 {target_name}"
+        if not cmd.startswith("#"):
+            return cmd
+
+        # A. 處理 '#傷兵 <名稱>'
+        m_injury = re.match(r"^#傷兵\s+(.+)$", cmd)
+        if m_injury:
+            raw_target = m_injury.group(1).strip()
+            canonical = self._resolve_canonical_league_manager(raw_target)
+            if canonical and canonical != raw_target:
+                logging.info(f"[IntentRouter] 將 '{cmd}' 中的玩家名稱 '{raw_target}' 校準為清冊名稱 '{canonical}'")
+                return f"#傷兵 {canonical}"
+            return cmd
+
+        # B. 處理 '#玩家'、'#對戰'、'#比分'、'#積分'（可能帶有前置或後置時間詞）
+        from src.services.command_temporal_parser import CommandTemporalParser
+        parser = CommandTemporalParser()
+        body = cmd[1:].strip()
+
+        for target_cmd in ("玩家", "對戰", "比分", "積分"):
+            idx = body.find(target_cmd)
+            if idx == -1:
+                continue
+            prefix = body[:idx].strip()
+            suffix = body[idx + len(target_cmd):].strip()
+            if not suffix:
+                break
+
+            # 若 suffix 含有時間詞（例如 '安迪 W2' 或 '安迪 昨天'），先分離時間詞，僅當無任何後置時間詞時才直接將整個 suffix 視為玩家名稱
+            s_specs, s_rem, s_invalid = parser._extract_temporal_tokens(suffix)
+            if not s_invalid and not s_specs:
+                direct_canonical = self._resolve_canonical_league_manager(suffix)
+                if direct_canonical:
+                    if direct_canonical != suffix:
+                        logging.info(
+                            f"[IntentRouter] 將 '{cmd}' 中的玩家名稱 '{suffix}' 校準為清冊名稱 '{direct_canonical}'"
+                        )
+                    prefix_part = f"{prefix}" if prefix else ""
+                    return f"#{prefix_part}{target_cmd} {direct_canonical}"
+
+            if not s_invalid and s_rem:
+                canonical = self._resolve_canonical_league_manager(s_rem)
+                if canonical:
+                    if canonical != s_rem:
+                        logging.info(
+                            f"[IntentRouter] 將 '{cmd}' 中的玩家名稱 '{s_rem}' 校準為清冊名稱 '{canonical}'"
+                        )
+                    temporal_tokens = " ".join(spec.raw_token for spec in s_specs if spec.raw_token)
+                    prefix_part = f"{prefix}" if prefix else ""
+                    if temporal_tokens:
+                        return f"#{prefix_part}{target_cmd} {canonical} {temporal_tokens}"
+                    return f"#{prefix_part}{target_cmd} {canonical}"
+                elif target_cmd == "玩家" and not prefix and not s_specs:
+                    logging.info(
+                        f"[IntentRouter] '{s_rem}' 不在聯賽玩家名單內，自動將 '{cmd}' 改派為 '#球員 {s_rem}'"
+                    )
+                    return f"#球員 {s_rem}"
+            break
+
         return cmd
 
     def _handle_llm_flow(self, event: MessageEvent, configuration: Configuration, text: str, is_mentioned: bool = False) -> None:
