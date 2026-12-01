@@ -298,7 +298,7 @@ def test_live_team_injury_service_parses_yahoo_html_and_espn_notes():
         "status": "O",
         "injury_note": "Knee",
         "roster_slot": "IL",
-        "return_date": "整季報銷 (OFS)",
+        "return_date": "Out for Season (OFS)",
     }
 
 
@@ -341,7 +341,7 @@ def test_live_team_injury_service_fetch_espn_injury_map_extracts_return_date_and
     veesaar_key = LiveTeamInjuryService.normalize_player_key("Henri Veesaar")
     assert result[curry_key]["injury_note"] == "Abdomen"
     assert result[curry_key]["return_date"] == "2026-12-07"
-    assert result[veesaar_key]["return_date"] == "整季報銷 (OFS)"
+    assert result[veesaar_key]["return_date"] == "Out for Season (OFS)"
     LiveTeamInjuryService._espn_injury_cache.clear()
 
 
@@ -373,7 +373,7 @@ def test_injury_handler_uses_live_web_injury_service_without_legacy_api(mock_con
                 "status": "D",
                 "injury_note": "Knee",
                 "roster_slot": "BN",
-                "return_date": "2026-12-02",
+                "return_date": "Out for Season (OFS)",
             },
         ],
     }
@@ -410,29 +410,29 @@ def test_injury_handler_uses_live_web_injury_service_without_legacy_api(mock_con
         rows = body_contents[3]["contents"]
         assert len(rows) == 3
 
-        # Row 0: IL (藍底) + 2026-12-07 + O (深紅)
+        # Row 0: IL (藍底) + ETA: 2026-12-07 + O (深紅)
         row0_left = rows[0]["contents"][0]
         assert row0_left["contents"][0]["text"] == "K. Porter Jr. - Ankle"
         assert row0_left["contents"][1]["contents"][0]["backgroundColor"] == "#EBF5FB"
         assert row0_left["contents"][1]["contents"][0]["contents"][0]["text"] == "IL"
-        assert row0_left["contents"][1]["contents"][1]["text"] == "預計回歸：2026-12-07"
+        assert row0_left["contents"][1]["contents"][1]["text"] == "ETA: 2026-12-07"
         assert row0_left["contents"][1]["contents"][1]["color"] == "#888888"
         assert rows[0]["contents"][1]["backgroundColor"] == "#922B21"
 
-        # Row 1: Util (紅底) + 2026-12-03 + Q (橘色)
+        # Row 1: Util (紅底) + ETA: 2026-12-03 + Q (橘色)
         row1_left = rows[1]["contents"][0]
         assert row1_left["contents"][0]["text"] == "L. James - Back"
         assert row1_left["contents"][1]["contents"][0]["backgroundColor"] == "#FDEDEC"
         assert row1_left["contents"][1]["contents"][0]["contents"][0]["text"] == "Util"
-        assert row1_left["contents"][1]["contents"][1]["text"] == "預計回歸：2026-12-03"
+        assert row1_left["contents"][1]["contents"][1]["text"] == "ETA: 2026-12-03"
         assert rows[1]["contents"][1]["backgroundColor"] == "#E67E22"
 
-        # Row 2: BN (灰底) + 2026-12-02 + D (紅橘色)
+        # Row 2: BN (灰底) + Out for Season (OFS) 不加 ETA 前綴 + D (紅橘色)
         row2_left = rows[2]["contents"][0]
         assert row2_left["contents"][0]["text"] == "C. Martin - Knee"
         assert row2_left["contents"][1]["contents"][0]["backgroundColor"] == "#F4F6F6"
         assert row2_left["contents"][1]["contents"][0]["contents"][0]["text"] == "BN"
-        assert row2_left["contents"][1]["contents"][1]["text"] == "預計回歸：2026-12-02"
+        assert row2_left["contents"][1]["contents"][1]["text"] == "Out for Season (OFS)"
         assert rows[2]["contents"][1]["backgroundColor"] == "#D35400"
 
 

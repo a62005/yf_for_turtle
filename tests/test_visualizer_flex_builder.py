@@ -214,7 +214,7 @@ def test_all_cards_schema_validation():
         ("S. Curry", "Abdomen", "O", "#922B21", "IL", "2026-12-07"),
         ("L. James", "Back", "Q", "#E67E22", "Util", "2026-12-03"),
         ("Z. LaVine", "Knee", "O", "#922B21", "BN", "2026-12-02"),
-        ("H. Veesaar", "Knee", "O", "#922B21", "IL+", "整季報銷 (OFS)"),
+        ("H. Veesaar", "Knee", "O", "#922B21", "IL+", "Out for Season (OFS)"),
     ]
     card3_rich = build_status_badge_list_card(
         "胡哲",

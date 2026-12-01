@@ -542,10 +542,15 @@ def build_status_badge_list_card(
                         }
                     )
                 if return_date:
+                    ret_lower = return_date.lower()
+                    if ret_lower.startswith("out for season") or ret_lower.startswith("eta:"):
+                        return_display = return_date
+                    else:
+                        return_display = f"ETA: {return_date}"
                     sub_meta_contents.append(
                         {
                             "type": "text",
-                            "text": f"預計回歸：{return_date}",
+                            "text": return_display,
                             "size": "xxs",
                             "color": "#888888",
                             "flex": 1,

@@ -44,10 +44,10 @@ class LiveTeamInjuryService:
 
     @staticmethod
     def format_return_estimate(return_date: str | None = None, fantasy_status: str | None = None) -> str:
-        """將 ESPN 傷兵預估回歸日與狀態格式化為可顯示字串；OFS 顯示為整季報銷。"""
+        """將 ESPN 傷兵預估回歸日與狀態格式化為可顯示字串；OFS 顯示為 Out for Season (OFS)。"""
         status_upper = str(fantasy_status or "").strip().upper()
         if status_upper == "OFS":
-            return "整季報銷 (OFS)"
+            return "Out for Season (OFS)"
         ret_str = str(return_date or "").strip()
         return ret_str
 
