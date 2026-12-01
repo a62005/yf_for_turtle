@@ -377,23 +377,103 @@ def build_matchup_comparison_card(title: str, subtitle: dict | str = None, compa
     return _create_bubble(body_contents)
 
 
-def build_status_badge_list_card(title: str, subtitle: str = None, items: list = None, empty_msg: str = "🟢 目前全隊球員皆健康！") -> dict:
+def get_roster_slot_style(roster_slot: str) -> tuple[str, str, str]:
+    """Get (backgroundColor, borderColor, textColor) for a fantasy roster slot pill."""
+    slot_upper = str(roster_slot or "").upper().strip()
+    if slot_upper in ("IL", "IL+", "IR", "IR+", "DL", "DL+", "NA"):
+        return "#EBF5FB", "#AED6F1", "#2980B9"
+    if slot_upper in ("BN", "BENCH"):
+        return "#F4F6F6", "#D5DBDB", "#566573"
+    return "#FDEDEC", "#F5B7B1", "#C0392B"
+
+
+def build_status_badge_list_card(
+    title: str,
+    subtitle: str = None,
+    items: list = None,
+    empty_msg: str = "🟢 目前全隊球員皆健康！",
+    top_tag: str | None = None,
+    date_str: str | None = None,
+) -> dict:
     """Build a card displaying status badges for team members.
 
     Args:
         title: Main title.
         subtitle: Subtitle.
-        items: List of tuples representing player status:
-            [
-                (name, injury_detail, status_code, status_color)
-            ]
+        items: List of tuples or dicts representing player status:
+            Tuple: (name, injury_detail, status_code, status_color[, roster_slot[, return_date]])
+            Dict: {"name", "injury", "status", "color", "roster_slot", "return_date"}
         empty_msg: Message to display if there are no items.
+        top_tag: Optional centered top tag (e.g. "INJURY REPORT").
+        date_str: Optional query date aligned to the bottom-right of the title (e.g. "2026-12-01").
 
     Returns:
         dict: LINE Flex bubble message.
     """
     body_contents = []
-    body_contents.append(_create_header(title, subtitle))
+    if top_tag:
+        body_contents.append(
+            {
+                "type": "text",
+                "text": str(top_tag),
+                "weight": "bold",
+                "size": "xxs",
+                "color": "#cccccc",
+                "align": "center",
+                "margin": "xs",
+            }
+        )
+
+    resolved_date = str(date_str or "").strip()
+    if resolved_date:
+        header_contents = [
+            {
+                "type": "box",
+                "layout": "horizontal",
+                "alignItems": "flex-end",
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": title,
+                        "weight": "bold",
+                        "size": "xl",
+                        "color": "#111111",
+                        "flex": 1,
+                    },
+                    {
+                        "type": "text",
+                        "text": resolved_date,
+                        "size": "xs",
+                        "weight": "bold",
+                        "color": "#888888",
+                        "align": "end",
+                        "flex": 0,
+                    },
+                ],
+            }
+        ]
+        if subtitle:
+            header_contents.append(
+                {
+                    "type": "text",
+                    "text": subtitle,
+                    "size": "xs",
+                    "color": "#888888",
+                }
+            )
+        body_contents.append(
+            {
+                "type": "box",
+                "layout": "vertical",
+                "spacing": "xs",
+                "contents": header_contents,
+            }
+        )
+        body_contents.append(_create_separator())
+    else:
+        body_contents.append(_create_header(title, subtitle))
+        if top_tag:
+            body_contents.append(_create_separator())
 
     if not items:
         body_contents.append({
@@ -414,14 +494,99 @@ def build_status_badge_list_card(title: str, subtitle: str = None, items: list =
     else:
         rows_contents = []
         for item in items:
-            name = item[0]
-            injury = item[1] if len(item) > 1 else None
-            status_code = item[2] if len(item) > 2 else ""
-            badge_color = item[3] if len(item) > 3 else "#7F8C8D"
+            if isinstance(item, dict):
+                name = item.get("name", "")
+                injury = item.get("injury")
+                status_code = item.get("status", "")
+                badge_color = item.get("color", "#7F8C8D")
+                roster_slot = str(item.get("roster_slot") or "").strip()
+                return_date = str(item.get("return_date") or "").strip()
+            else:
+                name = item[0]
+                injury = item[1] if len(item) > 1 else None
+                status_code = item[2] if len(item) > 2 else ""
+                badge_color = item[3] if len(item) > 3 else "#7F8C8D"
+                roster_slot = str(item[4] or "").strip() if len(item) > 4 else ""
+                return_date = str(item[5] or "").strip() if len(item) > 5 else ""
 
             left_text = name
             if injury:
                 left_text = f"{name} - {injury}"
+
+            if roster_slot or return_date:
+                sub_meta_contents = []
+                if roster_slot:
+                    slot_bg, slot_border, slot_color = get_roster_slot_style(roster_slot)
+                    sub_meta_contents.append(
+                        {
+                            "type": "box",
+                            "layout": "vertical",
+                            "backgroundColor": slot_bg,
+                            "borderColor": slot_border,
+                            "borderWidth": "1px",
+                            "cornerRadius": "4px",
+                            "paddingStart": "6px",
+                            "paddingEnd": "6px",
+                            "paddingTop": "1px",
+                            "paddingBottom": "1px",
+                            "flex": 0,
+                            "contents": [
+                                {
+                                    "type": "text",
+                                    "text": roster_slot,
+                                    "size": "xxs",
+                                    "weight": "bold",
+                                    "color": slot_color,
+                                }
+                            ],
+                        }
+                    )
+                if return_date:
+                    ret_lower = return_date.lower()
+                    if ret_lower.startswith("out for season") or ret_lower.startswith("eta:"):
+                        return_display = return_date
+                    else:
+                        return_display = f"ETA: {return_date}"
+                    sub_meta_contents.append(
+                        {
+                            "type": "text",
+                            "text": return_display,
+                            "size": "xxs",
+                            "color": "#888888",
+                            "flex": 1,
+                        }
+                    )
+
+                left_node = {
+                    "type": "box",
+                    "layout": "vertical",
+                    "spacing": "xs",
+                    "flex": 8,
+                    "contents": [
+                        {
+                            "type": "text",
+                            "text": left_text,
+                            "size": "sm",
+                            "color": "#333333",
+                        },
+                        {
+                            "type": "box",
+                            "layout": "horizontal",
+                            "alignItems": "center",
+                            "spacing": "sm",
+                            "contents": sub_meta_contents,
+                        },
+                    ],
+                }
+            else:
+                left_node = {
+                    "type": "text",
+                    "text": left_text,
+                    "size": "sm",
+                    "color": "#333333",
+                    "gravity": "center",
+                    "flex": 8,
+                }
 
             badge_box = {
                 "type": "box",
@@ -449,15 +614,9 @@ def build_status_badge_list_card(title: str, subtitle: str = None, items: list =
                 "type": "box",
                 "layout": "horizontal",
                 "alignItems": "center",
+                "spacing": "sm",
                 "contents": [
-                    {
-                        "type": "text",
-                        "text": left_text,
-                        "size": "sm",
-                        "color": "#333333",
-                        "gravity": "center",
-                        "flex": 8
-                    },
+                    left_node,
                     badge_box
                 ]
             })

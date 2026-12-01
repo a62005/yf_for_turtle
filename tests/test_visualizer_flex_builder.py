@@ -205,10 +205,25 @@ def test_all_cards_schema_validation():
     card2 = build_matchup_comparison_card("WEEK 6 MATCHUP", subtitle_dict, comparison_rows)
     FlexContainer.from_json(json.dumps(card2))
     
-    # 3. Injury card
+    # 3. Injury card (legacy + Plan B with roster slot, return date, top tag & query date)
     items = [("S. Curry", "Knee", "O", "#922B21")]
     card3 = build_status_badge_list_card("Injury Report", "Active", items)
     FlexContainer.from_json(json.dumps(card3))
+
+    items_rich = [
+        ("S. Curry", "Abdomen", "O", "#922B21", "IL", "2026-12-07"),
+        ("L. James", "Back", "Q", "#E67E22", "Util", "2026-12-03"),
+        ("Z. LaVine", "Knee", "O", "#922B21", "BN", "2026-12-02"),
+        ("H. Veesaar", "Knee", "O", "#922B21", "IL+", "Out for Season (OFS)"),
+    ]
+    card3_rich = build_status_badge_list_card(
+        "胡哲",
+        "來囉來囉你的球員",
+        items_rich,
+        top_tag="INJURY REPORT",
+        date_str="2026-12-01",
+    )
+    FlexContainer.from_json(json.dumps(card3_rich))
     
     # 4. Button card
     buttons = [("陳威", "#對戰 陳威")]

@@ -1,5 +1,7 @@
 import re
 import logging
+from datetime import datetime
+import pytz
 from linebot.v3.webhooks import MessageEvent
 from linebot.v3.messaging import Configuration
 from .base_handler import BaseHandler
@@ -9,6 +11,10 @@ from src.fetcher import YahooFantasyFetcher
 import yahoofantasy
 from src.services.live_team_injury_service import LiveTeamInjuryService
 from src.visualizer.flex_builder import build_status_badge_list_card, get_status_color
+
+
+def _get_now_tw() -> datetime:
+    return datetime.now(pytz.timezone("Asia/Taipei"))
 
 
 class InjuryHandler(BaseHandler):
@@ -53,11 +59,20 @@ class InjuryHandler(BaseHandler):
                 player_name_obj = getattr(player, "name", None)
                 full_name = getattr(player_name_obj, "full", "Unknown Player") if player_name_obj else "Unknown Player"
                 injury_note = getattr(player, "injury_note", "Injured")
+                selected_pos_obj = getattr(player, "selected_position", None)
+                roster_slot = (
+                    str(getattr(selected_pos_obj, "position", "") or "").strip()
+                    if selected_pos_obj is not None
+                    else ""
+                )
+                return_date = str(getattr(player, "return_date", "") or "").strip()
                 injured_players.append(
                     {
                         "full_name": full_name,
                         "status": str(status).strip(),
                         "injury_note": injury_note,
+                        "roster_slot": roster_slot,
+                        "return_date": return_date,
                     }
                 )
         return official_name, injured_players
@@ -131,9 +146,18 @@ class InjuryHandler(BaseHandler):
             status = p.get("status") or "INJ"
             injury_note = p.get("injury_note") or "Injured"
             status_color = get_status_color(status)
-            items.append((abbrev_name, injury_note, status, status_color))
+            roster_slot = str(p.get("roster_slot") or "").strip()
+            return_date = str(p.get("return_date") or "").strip()
+            items.append((abbrev_name, injury_note, status, status_color, roster_slot, return_date))
 
-        flex_dict = build_status_badge_list_card(target_manager_name, official_name, items)
+        query_date = _get_now_tw().strftime("%Y-%m-%d")
+        flex_dict = build_status_badge_list_card(
+            target_manager_name,
+            official_name,
+            items,
+            top_tag="INJURY REPORT",
+            date_str=query_date,
+        )
 
         self.reply_flex(event, configuration, f"🏥 {target_manager_name} 的傷兵名單", flex_dict)
 
