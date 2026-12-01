@@ -42,10 +42,20 @@ class LiveTeamInjuryService:
         text = re.sub(r"\s+", " ", text).strip()
         return text
 
+    @staticmethod
+    def format_return_estimate(return_date: str | None = None, fantasy_status: str | None = None) -> str:
+        """將 ESPN 傷兵預估回歸日與狀態格式化為可顯示字串；OFS 顯示為整季報銷。"""
+        status_upper = str(fantasy_status or "").strip().upper()
+        if status_upper == "OFS":
+            return "整季報銷 (OFS)"
+        ret_str = str(return_date or "").strip()
+        return ret_str
+
     @classmethod
-    def fetch_espn_injury_map(cls, sport: str = "nba", timeout: int = 10) -> dict[str, str]:
+    def fetch_espn_injury_map(cls, sport: str = "nba", timeout: int = 10) -> dict[str, dict[str, str]]:
         """
-        從 ESPN 官方傷兵端點獲取全聯盟傷兵的具體傷勢部位對照表：{normalized_player_name: injury_note}。
+        從 ESPN 官方傷兵端點獲取全聯盟傷兵對照表：
+        {normalized_player_name: {"injury_note": str, "return_date": str, "fantasy_status": str}}。
         內建 5 分鐘記憶體快取避免短時間重複請求。
         """
         sport_key = str(sport or "nba").lower().strip()
@@ -53,7 +63,7 @@ class LiveTeamInjuryService:
             return dict(cls._espn_injury_cache[sport_key])
 
         url = cls.ESPN_INJURIES_URLS.get(sport_key, cls.ESPN_INJURIES_URLS["nba"])
-        injury_map: dict[str, str] = {}
+        injury_map: dict[str, dict[str, str]] = {}
         try:
             resp = requests.get(url, timeout=timeout)
             if resp.status_code != 200:
@@ -84,28 +94,73 @@ class LiveTeamInjuryService:
                     if m_paren:
                         inj_type = m_paren.group(1).strip().title()
 
-                if inj_type:
+                raw_return_date = str(details.get("returnDate") or "").strip()
+                fantasy_status_obj = details.get("fantasyStatus") or {}
+                fantasy_status = (
+                    str(fantasy_status_obj.get("abbreviation") or "").strip()
+                    if isinstance(fantasy_status_obj, dict)
+                    else ""
+                )
+                return_date = cls.format_return_estimate(raw_return_date, fantasy_status)
+
+                if inj_type or return_date:
+                    entry = {
+                        "injury_note": inj_type,
+                        "return_date": return_date,
+                        "fantasy_status": fantasy_status,
+                    }
                     norm_key = cls.normalize_player_key(display_name)
                     if norm_key:
-                        injury_map[norm_key] = inj_type
+                        injury_map[norm_key] = entry
                     raw_lower = display_name.lower().strip()
-                    injury_map[raw_lower] = inj_type
+                    injury_map[raw_lower] = entry
 
         if injury_map:
             cls._espn_injury_cache[sport_key] = dict(injury_map)
         return injury_map
 
+    @staticmethod
+    def _extract_roster_slot(row_html: str) -> str:
+        """從單一球員 <tr> HTML 中擷取玩家放置的陣容格位（例如 PG、C、Util、BN、IL、IL+）。"""
+        if not row_html:
+            return ""
+        pos_span_m = re.search(
+            r'<span[^>]*class="[^"]*\bpos-label\b[^"]*"[^>]*>(.*?)</span>',
+            row_html,
+            re.S | re.I,
+        )
+        if pos_span_m:
+            raw_text = re.sub(r"<[^>]+>", "", pos_span_m.group(1))
+            slot = html_lib.unescape(re.sub(r"\s+", " ", raw_text).strip())
+            if slot:
+                return slot
+            data_pos_m = re.search(r'data-pos="([^"]+)"', pos_span_m.group(0), re.I)
+            if data_pos_m:
+                return html_lib.unescape(data_pos_m.group(1).strip())
+
+        pos_td_m = re.search(
+            r'<td[^>]*class="[^"]*\bpos\b[^"]*"[^>]*>(.*?)</td>',
+            row_html,
+            re.S | re.I,
+        )
+        if pos_td_m:
+            raw_text = re.sub(r"<[^>]+>", "", pos_td_m.group(1))
+            slot = html_lib.unescape(re.sub(r"\s+", " ", raw_text).strip())
+            if slot:
+                return slot
+        return ""
+
     @classmethod
     def parse_yahoo_team_html(
         cls,
         html_text: str,
-        espn_injury_map: dict[str, str] | None = None,
+        espn_injury_map: dict[str, str | dict[str, str]] | None = None,
         fallback_official_name: str = "Unknown Team",
     ) -> dict:
         """
         從 Yahoo Fantasy 單一隊伍頁面 HTML 解析出：
         - official_name: 該隊在 Yahoo 上的官方隊名
-        - injured_players: [{"full_name": str, "status": str, "injury_note": str}, ...]
+        - injured_players: [{"full_name": str, "status": str, "injury_note": str, "roster_slot": str, "return_date": str}, ...]
         若頁面為未登入或無權限頁面則拋出 RuntimeError。
         """
         if not html_text or not str(html_text).strip():
@@ -131,17 +186,31 @@ class LiveTeamInjuryService:
                 if extracted_team:
                     official_name = extracted_team
 
-        # 2. 擷取所有球員欄位 <td class="...player...">...</td>
-        player_tds = re.findall(
-            r'<td[^>]*class="[^"]*\bplayer\b[^"]*"[^>]*>(.*?)</td>',
-            html_text,
-            re.S | re.I,
-        )
+        # 2. 優先以 <tr> 為單位擷取「玩家放置格位 + 球員欄位」，無 <tr> 時退回直接掃 <td class="...player...">
+        row_entries: list[tuple[str, str]] = []
+        for tr_html in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html_text, re.S | re.I):
+            td_m = re.search(
+                r'<td[^>]*class="[^"]*\bplayer\b[^"]*"[^>]*>(.*?)</td>',
+                tr_html,
+                re.S | re.I,
+            )
+            if not td_m:
+                continue
+            roster_slot = cls._extract_roster_slot(tr_html)
+            row_entries.append((roster_slot, td_m.group(1)))
+
+        if not row_entries:
+            player_tds = re.findall(
+                r'<td[^>]*class="[^"]*\bplayer\b[^"]*"[^>]*>(.*?)</td>',
+                html_text,
+                re.S | re.I,
+            )
+            row_entries = [("", td_html) for td_html in player_tds]
 
         injured_players: list[dict] = []
         seen_names: set[str] = set()
 
-        for td_html in player_tds:
+        for roster_slot, td_html in row_entries:
             # 找出球員名稱連結 <a class="...name..." ...>Player Name</a>
             name_m = re.search(
                 r'<a[^>]*class="[^"]*\bname\b[^"]*"[^>]*>(.*?)</a>',
@@ -184,20 +253,29 @@ class LiveTeamInjuryService:
                 continue
             seen_names.add(dedup_key)
 
-            # 對照 ESPN 傷兵部位，若未命中則使用 Yahoo 標籤的 title (如 Questionable / Out) 或預設 Injured
+            # 對照 ESPN 傷兵部位與預計回歸日（相容舊版 str 值與新版 dict 值）
             norm_key = cls.normalize_player_key(full_name)
-            injury_note = (
-                espn_map.get(norm_key)
-                or espn_map.get(dedup_key)
-                or status_title
-                or "Injured"
-            )
+            espn_entry = espn_map.get(norm_key) or espn_map.get(dedup_key)
+            espn_note = ""
+            return_date = ""
+            if isinstance(espn_entry, dict):
+                espn_note = str(espn_entry.get("injury_note") or "").strip()
+                return_date = cls.format_return_estimate(
+                    espn_entry.get("return_date"),
+                    espn_entry.get("fantasy_status"),
+                )
+            elif isinstance(espn_entry, str):
+                espn_note = espn_entry.strip()
+
+            injury_note = espn_note or status_title or "Injured"
 
             injured_players.append(
                 {
                     "full_name": full_name,
                     "status": status_code,
                     "injury_note": injury_note,
+                    "roster_slot": roster_slot,
+                    "return_date": return_date,
                 }
             )
 
